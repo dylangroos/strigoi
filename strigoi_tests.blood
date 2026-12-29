@@ -189,3 +189,10 @@ test "vibrato and FM keep a note at full level" {
         assert (loudest(made.samples, 0.3, 0.9) - loudest(plain.samples, 0.3, 0.9)).abs() < 0.02
     }
 }
+
+test "very deep songs are refused and do not overflow" {
+    let src = "s(\"bd\")"
+    for _ in 0..2_400 { src = "$src.fast(1.5)" }
+    let song = eval(src)?
+    assert song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense
+}

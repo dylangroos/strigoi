@@ -116,7 +116,7 @@ Numbers in most functions can be patterns too: `.fast("<1 2>")`.
 ## Use it from Blood
 
 ```sh
-blood pkg add github:dylangroos/strigoi@v0.2.0
+blood pkg add github:dylangroos/strigoi@v0.2.1
 ```
 
 There is nothing to approve: the library has no access to files, the network or anything else on the computer. A complete `main.blood` for an app made with `blood new app`:

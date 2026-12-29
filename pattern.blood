@@ -116,7 +116,8 @@ priv enum Node {
 priv const MAX_NODES: u64 = 200_000
 /// Most work one query may do, so a typo such as `bd*999999` is reported and does not run forever.
 pub const QUERY_BUDGET: u64 = 200_000
-priv const MAX_DEPTH: u64 = 400
+/// Most patterns inside patterns, low enough to fit a 1 MB stack, as in a browser.
+priv const MAX_DEPTH: u64 = 96
 
 /// A song: its patterns, its words and its tempo.
 pub struct Song {
