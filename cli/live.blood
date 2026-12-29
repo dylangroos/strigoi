@@ -1,0 +1,173 @@
+/// Playing a song file while it is being edited.
+namespace strigoi_cli
+
+/// How far ahead of the listener sound is made. Lower reacts faster to edits; higher is safer.
+priv const LEAD_NS: u64 = 220_000_000
+priv const CHUNK: u64 = 960
+/// Chunks between looks at the file.
+priv const LOOK_EVERY: u64 = 5
+
+/// No program that can play sound was found.
+@derive(Copy)
+priv struct NoPlayer {}
+
+/// A command that plays samples from its standard input, and whether it wants a WAV header first.
+priv struct Player { command: std.sys.Command, header: bool }
+
+priv fn find_player() -> Player needs { std.sys.Env, std.sys.Fs } fails { NoPlayer } {
+    let rate = "${strigoi.RATE}"
+    let options: Vec<(str, Vec<str>, bool)> = [
+        ("pw-cat", ["-p", "--raw", "--format", "s16", "--rate", rate.clone(), "--channels", "2", "-"], false),
+        ("aplay", ["-q", "-t", "raw", "-f", "S16_LE", "-r", rate.clone(), "-c", "2", "-"], false),
+        ("play", ["-q", "-t", "raw", "-e", "signed", "-b", "16", "-r", rate.clone(), "-c", "2", "-"], false),
+        ("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet", "-fflags", "nobuffer", "-probesize", "32", "-f", "wav", "-i", "-"], true),
+    ]
+    for option in options {
+        if std.sys.which(option.0, .BinaryOnly) is .Some(_) {
+            let command = std.sys.command(option.0)
+            command.args = option.1.clone()
+            command.stdout = .Null
+            command.stderr = .Null
+            return Player { command, header: option.2 }
+        }
+    }
+    fail NoPlayer {}
+}
+
+/// Where the bytes `from..to` of `old` are in `new`, or `.None` if the edit touched them.
+///
+/// While the file has a mistake, the last good version plays on. Its steps are still lit wherever
+/// the text before and after the edit is unchanged.
+priv fn moved(old: str, new: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let shorter = std.num.min(old.len(), new.len())
+    let head: u64 = 0
+    while head < shorter && old.byte(head) == new.byte(head) { head += 1 }
+    if to <= head { return .Some((from, to)) }
+    let tail: u64 = 0
+    while tail < shorter - head && old.byte(old.len() - 1 - tail) == new.byte(new.len() - 1 - tail) { tail += 1 }
+    if from < old.len() - tail { return .None }
+    .Some((from + new.len() - old.len(), to + new.len() - old.len()))
+}
+
+test "marks follow text around an edit" {
+    assert moved("a bd", "a bd", 2, 4) == .Some((2, 4))
+    assert moved("a bd", "a bd (", 2, 4) == .Some((2, 4))
+    assert moved("a bd", "xy a bd", 2, 4) == .Some((5, 7))
+    assert moved("xy a bd", "a bd", 5, 7) == .Some((2, 4))
+    assert moved("a bd c", "a sd c", 2, 4) == .None
+    assert moved("bd bd", "bd", 3, 5) == .None
+}
+
+priv struct View {
+    /// The file as it is now.
+    src: str
+    /// The text of the version that plays, which is older while `src` has a mistake.
+    playing: str = ""
+    path: str
+    note: str = ""
+}
+
+/// The song text with the sounding steps lit, and one status line under it.
+priv fn draw(e: strigoi.Engine, view: View, heard: u64) -> str {
+    // Each row is placed by number and long rows are not wrapped, so a small window cannot scroll.
+    let out = "\x1b[?7l\x1b[H"
+    let marks: Vec<(u64, u64)> = []
+    for g in e.glows {
+        if heard >= g.begin && heard < g.end {
+            if moved(view.playing, view.src, g.from.to_u64(), g.to.to_u64()) is .Some(mark) { marks.push(mark) }
+        }
+    }
+    let row: u64 = 1
+    let lit = false
+    for i in 0..view.src.len() {
+        let on = false
+        for m in marks {
+            if i >= m.0 && i < m.1 { on = true }
+        }
+        if on != lit {
+            out.push(if on { "\x1b[7m" } else { "\x1b[27m" })
+            lit = on
+        }
+        if view.src.byte(i) == '\n' {
+            row += 1
+            out.push("\x1b[K\x1b[$row;1H")
+        } else if view.src.is_char_boundary(i) {
+            let end = i + 1
+            while end < view.src.len() && !view.src.is_char_boundary(end) { end += 1 }
+            // Control bytes in the file must not reach the terminal.
+            if view.src.byte(i) >= 32 && view.src.byte(i) != 127 { out.push(view.src[i..end]) }
+        }
+    }
+    let cycle = (e.cycle() * 100.0).to_u64()
+    let hundredths = cycle % 100
+    let zero = if hundredths < 10 { "0" } else { "" }
+    out.push("\x1b[0m\x1b[K\x1b[${row + 1};1H\x1b[J\x1b[2m${view.path}  cycle ${cycle / 100}.$zero$hundredths  ${view.note}\x1b[0m\x1b[?7h")
+    out
+}
+
+/// Plays `path` until the player stops or the program is interrupted.
+priv fn live(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, NoPlayer } {
+    let view = View { src: std.sys.Fs.read_text(path)?, path: path.clone() }
+    let player = find_player()?
+    let screen = std.sys.Stdio.is_tty(1)
+    let e = strigoi.Engine.new(strigoi.Song.new())
+    load(mut e, mut view)
+    let shown = ""
+    if screen { std.sys.Stdio.write_out("\x1b[2J")? }
+    let child = std.sys.spawn_stdin(player.command)?
+    defer std.sys.PipeChild.abort(move child)
+    if player.header { child.write_all(strigoi.wav_header(0xFFFF_FF00))? }
+    let began = std.sys.Clock.now()
+    let samples: Vec<f32> = []
+    let bytes = std.bytes.Bytes.new()
+    let turn: u64 = 0
+    loop {
+        let made = e.frames * 1_000_000 / strigoi.RATE * 1000
+        if made > std.sys.Clock.now() - began + LEAD_NS {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        samples.clear()
+        bytes.clear()
+        e.render(mut samples, CHUNK)
+        strigoi.to_pcm16(samples, mut bytes)
+        child.write_all(bytes)?
+        turn += 1
+        if turn % LOOK_EVERY == 0 {
+            // An editor may be halfway through saving, so a failed read just waits for the next look.
+            let now = std.sys.Fs.read_text(path) ?? view.src.clone()
+            if now != view.src {
+                view.src = now
+                load(mut e, mut view)
+            }
+        }
+        if e.trouble is .Some(what) { view.note = "problem: $what" }
+        let lead = LEAD_NS / 1000 * strigoi.RATE / 1_000_000
+        let heard = if e.frames > lead { e.frames - lead } else { 0 }
+        e.forget_glows(heard)
+        if screen {
+            if turn % 2 == 0 {
+                std.sys.Stdio.write_out(draw(e, view, heard))?
+            }
+        } else if view.note != shown {
+            std.sys.Stdio.write_out("${view.note}\n")?
+            shown = view.note.clone()
+        }
+    }
+}
+
+/// Runs the new text. A song with a mistake is reported, and the old one plays on.
+priv fn load(mut e: strigoi.Engine, mut view: View) {
+    try {
+        e.swap(strigoi.eval(view.src)?)
+        view.playing = view.src.clone()
+        view.note = "playing"
+    } catch {
+        strigoi.Problem { at, what } => {
+            let (line, column) = strigoi.line_column(view.src, at)
+            e.trouble = .None
+            view.note = "${view.path}:$line:$column: $what (still playing the last version)"
+        }
+    }
+}

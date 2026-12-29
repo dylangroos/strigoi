@@ -1,0 +1,138 @@
+/// The `strigoi` command.
+namespace strigoi_cli
+
+priv const HELP: str = """
+strigoi: live-coded music
+
+  strigoi SONG                    play a song, and reload it whenever the file changes
+  strigoi render SONG OUT.wav     render to a WAV file (--cycles N, default 16)
+  strigoi events SONG             print events (--cycles N, default 1)
+
+"""
+
+priv struct Usage { what: str }
+
+priv fn span_text(s: strigoi.Span) -> str {
+    "${s.begin.num}/${s.begin.den} ${s.end.num}/${s.end.den}"
+}
+
+/// `s=bd note=48`, or the plain value.
+priv fn value_text(song: strigoi.Song, v: strigoi.Value) -> str {
+    match v {
+        .Num(x) => "$x"
+        .Word(id) => song.word(id)
+        .Sound(c) => {
+            let parts: Vec<str> = []
+            for slot in 0..strigoi.CONTROL_NAMES.len() {
+                if c.lookup(slot) is .Some(x) {
+                    let shown = if slot == strigoi.S { song.word(x.to_u32()) } else { "$x" }
+                    parts.push("${strigoi.CONTROL_NAMES[slot]}=$shown")
+                }
+            }
+            std.text.join(parts, " ")
+        }
+    }
+}
+
+priv fn events(src: str, cycles: u64) -> str fails { strigoi.Problem } {
+    let song = strigoi.eval(src)?
+    let found = song.query(strigoi.Span { begin: strigoi.Time.int(0), end: strigoi.Time.int(cycles.to_i64()) })
+    let out = ""
+    for h in found.haps {
+        let whole = if h.whole is .Some(w) { span_text(w) } else { "- -" }
+        out.push("$whole ${span_text(h.part)} ${value_text(song, h.value)}\n")
+    }
+    if found.too_dense { out.push("(too many events; the rest are not shown)\n") }
+    out
+}
+
+priv struct Request {
+    verb: str = ""
+    files: Vec<str> = []
+    cycles: Option<u64> = .None
+}
+
+priv fn read_request(args: Vec<str>) -> Request fails { Usage } {
+    let r = Request {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--cycles" {
+            i += 1
+            let text = if i < args.len() { args[i].clone() } else { "" }
+            let n = std.num.parse_u64(text) ?? 0
+            if n == 0 || n > 100_000 { fail Usage { what: "--cycles needs a number from 1 to 100000" } }
+            r.cycles = .Some(n)
+        } else if a.starts_with("--") {
+            fail Usage { what: "unknown option $a" }
+        } else if i == 0 && (a is "render" | "events") {
+            r.verb = a
+        } else {
+            r.files.push(a)
+        }
+        i += 1
+    }
+    if r.verb == "render" && r.files.len() == 2 && !r.files[1].ends_with(".wav") {
+        fail Usage { what: "the output file must end in .wav" }
+    }
+    if r.files.len() != (if r.verb == "render" { 2 } else { 1 }) { fail Usage { what: "" } }
+    r
+}
+
+/// Longest render, in seconds of sound.
+priv const MAX_RENDER: f64 = 1800.0
+
+priv fn render(src: str, cycles: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { strigoi.Problem, Usage } {
+    let song = strigoi.eval(src)?
+    if cycles.to_f64() / song.cps > MAX_RENDER { fail Usage { what: "that would be over half an hour; use fewer --cycles" } }
+    let recording = strigoi.record(move song, cycles)
+    if recording.trouble is .Some(what) { std.sys.Stdio.eprintln("strigoi: warning: $what") }
+    strigoi.to_wav(recording.samples)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let r = read_request(args) catch {
+        Usage { what } => {
+            std.sys.Stdio.eprintln(if what == "" { HELP } else { "strigoi: $what" })
+            return 2
+        }
+    }
+    let path = r.files[0].clone()
+    try {
+        let src = std.sys.Fs.read_text(path)?
+        match r.verb {
+            "events" => std.sys.Stdio.write_out(events(src, r.cycles ?? 1)?)?
+            "render" => std.sys.Fs.write(r.files[1], render(src, r.cycles ?? 16)?.into_vec())?
+            _ => live(path)?
+        }
+        0
+    } catch {
+        Usage { what } => {
+            std.sys.Stdio.eprintln("strigoi: $what")
+            2
+        }
+        NoPlayer {} => {
+            std.sys.Stdio.eprintln("strigoi: no audio player found; install ffmpeg (for ffplay) or sox (for play)")
+            1
+        }
+        strigoi.Problem { at, what } => {
+            let src = std.sys.Fs.read_text(path) ?? ""
+            let (line, column) = strigoi.line_column(src, at)
+            std.sys.Stdio.eprintln("$path:$line:$column: $what")
+            1
+        }
+        std.sys.IoError { path: what, kind } => {
+            std.sys.Stdio.eprintln("strigoi: $what: $kind")
+            1
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("strigoi: $path is not UTF-8 text (byte $at)")
+            1
+        }
+    }
+}

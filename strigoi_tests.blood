@@ -1,0 +1,149 @@
+/// Pattern results here were checked against Strudel 1.3.0's own output.
+namespace strigoi
+
+priv fn show(v: Value, song: Song) -> str {
+    match v {
+        .Num(x) => "$x"
+        .Word(id) => song.word(id)
+        .Sound(c) => if c.lookup(NOTE) is .Some(x) { "$x" } else { song.word(c.value_or(S, 0.0).to_u32()) }
+    }
+}
+
+/// The events that start in the first `cycles` cycles, as `value@begin+length`.
+priv fn heard(src: str, cycles: i64) -> str fails { Problem } {
+    let song = eval(src)?
+    let found = song.query(Span { begin: Time.int(0), end: Time.int(cycles) })
+    let out: Vec<str> = []
+    for h in found.haps {
+        if !h.starts() { continue }
+        let w = h.extent()
+        let n = w.length()
+        out.push("${show(h.value, song)}@${w.begin.num}/${w.begin.den}+${n.num}/${n.den}")
+    }
+    std.text.join(out, " ")
+}
+
+test "steps share a cycle" {
+    assert heard(r#""a [b c] ~""#, 1)? == "a@0/1+1/3 b@1/3+1/6 c@1/2+1/6"
+    assert heard(r#""a@3 b""#, 1)? == "a@0/1+3/4 b@3/4+1/4"
+    assert heard(r#""a _ b!2""#, 1)? == "a@0/1+1/2 b@1/2+1/4 b@3/4+1/4"
+    assert heard(r#""a . b c""#, 1)? == "a@0/1+1/2 b@1/2+1/4 c@3/4+1/4"
+}
+
+test "repeats and holds share a width, as in Strudel" {
+    assert heard(r#""a!2 _""#, 1)? == "a@0/1+1/2 a@1/2+1/2"
+    assert heard(r#""a!2 _ b""#, 1)? == "a@0/1+3/8 a@3/8+3/8 b@3/4+1/4"
+    assert heard(r#""a@3!2 b""#, 1)? == "a@0/1+1/3 a@1/3+1/3 b@2/3+1/3"
+}
+
+test "repeatCycles holds each cycle" {
+    assert heard(r#""<a b>".repeatCycles(2)"#, 4)? == "a@0/1+1/1 a@1/1+1/1 b@2/1+1/1 b@3/1+1/1"
+}
+
+test "a byte-order mark is skipped" { assert heard("\u{feff}s(\"bd\")", 1)? == "bd@0/1+1/1" }
+
+test "angle brackets take turns" {
+    assert heard(r#""<a b>""#, 3)? == "a@0/1+1/1 b@1/1+1/1 a@2/1+1/1"
+    assert heard(r#""<a@2 b>""#, 3)? == "a@0/1+2/1 b@2/1+1/1"
+}
+
+test "polymeter, ranges and stacks" {
+    assert heard(r#""{a b c}%2""#, 2)? == "a@0/1+1/2 b@1/2+1/2 c@1/1+1/2 a@3/2+1/2"
+    assert heard(r#""0 .. 2 9""#, 1)? == "0.0@0/1+1/6 1.0@1/6+1/6 2.0@1/3+1/6 9.0@1/2+1/2"
+    assert heard(r#""a, b c""#, 1)? == "a@0/1+1/1 b@0/1+1/2 c@1/2+1/2"
+}
+
+test "euclidean rhythms" {
+    assert euclid_steps(3, 8) == [true, false, false, true, false, false, true, false]
+    assert euclid_steps(5, 8) == [true, false, true, true, false, true, true, false]
+    assert heard(r#""a(3,8,2)""#, 1)? == "a@0/1+1/8 a@1/4+1/8 a@5/8+1/8"
+}
+
+test "functions change patterns" {
+    assert heard(r#""a b".rev()"#, 1)? == "a@1/2+1/2 b@0/1+1/2"
+    assert heard(r#""a".every(2, x => x.fast(2))"#, 2)? == "a@0/1+1/2 a@1/2+1/2 a@1/1+1/1"
+    assert heard(r#""a".every(2, fast(2))"#, 2)? == "a@0/1+1/2 a@1/2+1/2 a@1/1+1/1"
+    assert heard(r#""0 2".add("<0 10>")"#, 2)? == "0.0@0/1+1/2 2.0@1/2+1/2 10.0@1/1+1/2 12.0@3/2+1/2"
+    assert heard(r#"n("0 2").scale("C4:minor")"#, 1)? == "60.0@0/1+1/2 63.0@1/2+1/2"
+}
+
+test "labels play together and an underscore mutes" {
+    let src = "a: s(\"bd\")\n_b: s(\"sd\")\n$$: s(\"hh\") // on\nlet x = 2"
+    assert heard(src, 1)? == "bd@0/1+1/1 hh@0/1+1/1"
+}
+
+test "the same cycle always makes the same random choice" {
+    let src = r#""a*16?""#
+    assert heard(src, 4)? == heard(src, 4)?
+    assert heard(src, 4)?.len() > 0
+}
+
+priv fn problem(src: str) -> Problem {
+    try {
+        let _ = eval(src)?
+        Problem { at: 0, what: "" }
+    } catch { Problem { at, what } => Problem { at, what } }
+}
+
+test "mistakes point at the right byte" {
+    assert problem("s(\"bd [sd\")").at == 6
+    assert problem("s(\"bd\").wobble(2)").what == "`.wobble` is not supported"
+    assert problem("s(\"bd\"").at == 6
+    assert problem("s(\"bd\"").what == "expected `)` but found end of the song"
+    assert line_column("a\nbc", 3) == (2, 2)
+}
+
+test "impossible amounts are quiet and do not trap" {
+    for src in ["\"a(-9999999999999999999,8)\"", "\"a*0 b/0\"", "\"a\".fast(1/0)", "\"a\".late(99999999999999999999)"] {
+        let _ = heard(src, 2)?
+    }
+    let song = eval("s(\"bd*999999999\")")?
+    assert song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense
+}
+
+/// The first frame at or after `from` where the left channel is audible.
+priv fn first_sound(samples: [f32], from: u64) -> u64 {
+    for i in from..samples.len() / 2 { if samples[i * 2].abs() > 0.004 { return i } }
+    samples.len()
+}
+
+test "events start on their frame" {
+    let song = eval("setcps(2)\ns(\"~ rim\")")?
+    let made = record(move song, 1)
+    let at = first_sound(made.samples, 0)
+    assert at >= 12_000 && at < 12_004
+    assert made.trouble is .None
+}
+
+test "output stays in range and unknown sounds are reported" {
+    let loud = record(eval("setcps(4)\nstack(s(\"bd*8\"), s(\"sd*8\"), s(\"cp*8\")).gain(4)")?, 2)
+    for x in loud.samples { assert x.abs() <= 1.0 }
+    let odd = record(eval("setcps(4)\ns(\"nope\")")?, 1)
+    assert odd.trouble == .Some("there is no sound called `nope`")
+}
+
+test "a new version keeps the position" {
+    let e = Engine.new(eval("setcps(1)\ns(\"bd\")")?)
+    let out: Vec<f32> = []
+    e.render(mut out, 24_000)
+    e.swap(eval("setcps(2)\ns(\"hh\")")?)
+    assert (e.cycle() - 0.5).abs() < 0.0001
+    e.render(mut out, 12_000)
+    assert (e.cycle() - 1.0).abs() < 0.0001
+}
+
+test "the sound does not depend on how many frames are asked for" {
+    let src = "setcps(1.3)\ns(\"bd(3,8), hh*7\").room(\".1 .4\").size(\"1 3\").delay(.2)"
+    let whole = record(eval(src)?, 1)
+    let e = Engine.new(eval(src)?)
+    let pieces: Vec<f32> = []
+    // Sizes that never line up with a block.
+    while pieces.len() < 60_000 { e.render(mut pieces, 331) }
+    for i in 0..60_000 { assert pieces[i] == whole.samples[i] }
+}
+
+test "a recording has only the events of its own cycles" {
+    // `rim` is over in 50 ms, so the last half second is silent unless an extra one starts.
+    let made = record(eval("setcps(1.7)\ns(\"rim\")")?, 1)
+    assert first_sound(made.samples, 24_000) == made.samples.len()
+}

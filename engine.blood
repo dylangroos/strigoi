@@ -1,0 +1,545 @@
+/// The synth: asks the song what starts next, and mixes the voices those events start.
+namespace strigoi
+
+/// Output frames per second.
+pub const RATE: u64 = 48_000
+
+priv const RATE_F: f32 = 48_000.0
+priv const VOICES: u64 = 64
+/// Frames between questions to the song. Events still start on their exact frame.
+priv const BLOCK: u64 = 128
+/// Frames between filter and pitch updates.
+priv const CONTROL_EVERY: u32 = 16
+/// Most pattern work per block, so that asking always takes less time than the block plays for.
+priv const BLOCK_BUDGET: u64 = 20_000
+/// Block edges are rounded to this fraction of a cycle, and shared, so no event is lost or doubled.
+priv const GRID: i64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum Source { Osc(audio.OscShape), Supersaw, Noise, Pluck, Drum }
+
+/// A drum is a falling tone plus filtered noise. Times are decay constants in seconds.
+@derive(Copy)
+priv struct DrumShape {
+    hz: f32 = 0.0
+    /// Extra pitch at the start, and how fast it falls.
+    drop_hz: f32 = 0.0
+    drop_time: f32 = 0.02
+    tone: f32 = 0.0
+    tone_time: f32 = 0.1
+    noise: f32 = 0.0
+    noise_time: f32 = 0.1
+    /// Noise below this pitch is removed.
+    noise_hz: f32 = 1000.0
+    /// Adds the clashing square waves of a metal sound.
+    metal: f32 = 0.0
+    /// Quick repeated bursts, as in a clap.
+    bursts: u32 = 0
+}
+
+priv fn drum_shape(name: str) -> Option<DrumShape> {
+    .Some(match name {
+        "bd" | "kick" => DrumShape { hz: 47.0, drop_hz: 210.0, drop_time: 0.022, tone: 1.0, tone_time: 0.17, noise: 0.10, noise_time: 0.004, noise_hz: 1500.0 }
+        "sd" | "snare" => DrumShape { hz: 182.0, drop_hz: 120.0, drop_time: 0.012, tone: 0.50, tone_time: 0.07, noise: 0.62, noise_time: 0.085, noise_hz: 1400.0 }
+        "cp" | "clap" => DrumShape { noise: 0.85, noise_time: 0.075, noise_hz: 1100.0, bursts: 3 }
+        "hh" | "hat" => DrumShape { noise: 0.42, noise_time: 0.022, noise_hz: 8200.0, metal: 0.30 }
+        "oh" => DrumShape { noise: 0.38, noise_time: 0.17, noise_hz: 7400.0, metal: 0.32 }
+        "rim" | "rs" => DrumShape { hz: 1720.0, drop_hz: 500.0, drop_time: 0.003, tone: 0.60, tone_time: 0.011, noise: 0.22, noise_time: 0.006, noise_hz: 2500.0 }
+        "lt" => DrumShape { hz: 84.0, drop_hz: 60.0, drop_time: 0.04, tone: 0.85, tone_time: 0.18, noise: 0.05, noise_time: 0.02 }
+        "mt" => DrumShape { hz: 124.0, drop_hz: 80.0, drop_time: 0.035, tone: 0.80, tone_time: 0.15, noise: 0.05, noise_time: 0.02 }
+        "ht" => DrumShape { hz: 178.0, drop_hz: 100.0, drop_time: 0.03, tone: 0.75, tone_time: 0.12, noise: 0.05, noise_time: 0.02 }
+        "cr" | "crash" => DrumShape { noise: 0.42, noise_time: 0.65, noise_hz: 4800.0, metal: 0.28 }
+        "rd" | "ride" => DrumShape { noise: 0.16, noise_time: 0.32, noise_hz: 6500.0, metal: 0.40 }
+        "cb" | "cowbell" => DrumShape { noise_time: 0.10, noise_hz: 500.0, metal: 0.75 }
+        "sh" | "shaker" => DrumShape { noise: 0.34, noise_time: 0.045, noise_hz: 5600.0 }
+        _ => return .None
+    })
+}
+
+priv fn source_named(name: str) -> Option<Source> {
+    match name {
+        "sine" => .Some(.Osc(.Sine))
+        "sawtooth" | "saw" => .Some(.Osc(.Saw))
+        "square" | "pulse" => .Some(.Osc(.Pulse))
+        "triangle" | "tri" => .Some(.Osc(.Tri))
+        "supersaw" => .Some(.Supersaw)
+        "white" | "noise" | "pink" | "brown" => .Some(.Noise)
+        "pluck" | "piano" => .Some(.Pluck)
+        _ => if drum_shape(name) is .Some(_) { .Some(.Drum) } else { .None }
+    }
+}
+
+/// True when the synth can play a sound of this name.
+pub fn is_sound(name: str) -> bool { source_named(name) is .Some(_) }
+
+@derive(Copy)
+priv struct Voice {
+    active: bool = false
+    source: Source = .Drum
+    /// Frames to wait before starting, inside the current block.
+    wait: u64 = 0
+    age: u32 = 0
+    /// Frames until release.
+    hold: u32 = 0
+    hz: f32 = 0.0
+    speed: f32 = 1.0
+    detune: f32 = 0.0
+    attack: f32 = 0.0
+    decay: f32 = 0.0
+    sustain: f32 = 0.0
+    release: f32 = 0.0
+    level: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    lpf: Option<f32> = .None
+    lpq: f32 = 0.7
+    lpenv: f32 = 0.0
+    hpf: Option<f32> = .None
+    distort: f32 = 0.0
+    crush: f32 = 0.0
+    room: f32 = 0.0
+    delay: f32 = 0.0
+    seed: u64 = 1
+    osc: audio.PolyBlepOsc = audio.PolyBlepOsc {}
+    metal_a: audio.PolyBlepOsc = audio.PolyBlepOsc {}
+    metal_b: audio.PolyBlepOsc = audio.PolyBlepOsc {}
+    drum: DrumShape = DrumShape {}
+    drum_hz: f32 = 0.0
+    noise_env: f32 = 0.0
+    tone_env: f32 = 0.0
+    low: audio.CytomicSvf = audio.CytomicSvf {}
+    high: audio.CytomicSvf = audio.CytomicSvf {}
+    hiss: audio.CytomicSvf = audio.CytomicSvf {}
+}
+
+/// A step of the song text that sounds from `begin` until `end`, in output frames.
+@derive(Copy)
+pub struct Glow {
+    pub from: u32
+    pub to: u32
+    pub begin: u64
+    pub end: u64
+}
+
+/// Plays one song at a time.
+pub struct Engine {
+    pub song: Song
+    voices: Vec<Voice>
+    saws: Vec<audio.UnisonSupersaw>
+    plucks: Vec<audio.PluckVoice>
+    reverb: audio.HouseholderFdnReverb
+    echo: audio.PingPongDelay
+    /// Frames made so far.
+    pub frames: u64 = 0
+    /// Where the song was, in cycles, when `tempo_frame` was made. The tempo holds since then.
+    tempo_cycle: f64 = 0.0
+    tempo_frame: u64 = 0
+    edge: Time = Time {}
+    started: u64 = 0
+    room_size: f64 = 2.0
+    /// Set when the song is too dense to keep up with. It stays silent until the next version.
+    halted: bool = false
+    /// Nothing starts at or after this cycle.
+    stop: Option<Time> = .None
+    /// Steps that are sounding, for display.
+    pub glows: Vec<Glow> = []
+    /// The first thing that went wrong since this was last cleared.
+    pub trouble: Option<str> = .None
+}
+
+pub fn Engine.new(move song: Song) -> Engine {
+    let saws: Vec<audio.UnisonSupersaw> = []
+    for i in 0..VOICES { saws.push(audio.UnisonSupersaw.new(i + 1)) }
+    Engine {
+        song: move song
+        voices: Vec.filled(VOICES, Voice {})
+        saws: move saws
+        plucks: audio.new_pluck_pool(VOICES)
+        reverb: audio.HouseholderFdnReverb.new(2.0, 12.0, 0.45)
+        echo: audio.PingPongDelay.new(250.0, 0.5)
+    }
+}
+
+/// The position in cycles.
+pub fn Engine.cycle(e: Engine) -> f64 { e.cycle_at(e.frames) }
+
+priv fn Engine.cycle_at(e: Engine, frame: u64) -> f64 {
+    e.tempo_cycle + (frame - e.tempo_frame).to_f64() * e.song.cps / RATE.to_f64()
+}
+
+/// Switches to a new version of the song. The position is kept, and sounding notes ring out.
+pub fn Engine.swap(mut e: Engine, move song: Song) {
+    e.tempo_cycle = e.cycle()
+    e.tempo_frame = e.frames
+    e.song = move song
+    e.trouble = .None
+    e.halted = false
+    e.glows.clear()
+}
+
+/// Drops display marks that ended before `frame`.
+pub fn Engine.forget_glows(mut e: Engine, frame: u64) { e.glows.retain { g => g.end > frame } }
+
+/// Adds stereo frames to the end of `out`. The song is always asked in the same blocks, so the
+/// sound does not depend on how many frames each call wants.
+pub fn Engine.render(mut e: Engine, mut out: Vec<f32>, frames: u64) {
+    let left = frames
+    while left > 0 {
+        let at = e.frames % BLOCK
+        if at == 0 { e.start_events(BLOCK) }
+        let count = std.num.min(left, BLOCK - at)
+        for i in at..at + count { e.mix(mut out, i) }
+        e.frames += count
+        left -= count
+        if at + count == BLOCK {
+            for v in mut e.voices { v.wait = 0 }
+        }
+    }
+}
+
+/// Starts every event whose first moment falls in the next `count` frames.
+priv fn Engine.start_events(mut e: Engine, count: u64) {
+    let from = e.cycle()
+    let to = e.cycle_at(e.frames + count)
+    let end = Time.new(std.f64.floor(to * GRID.to_f64()).to_i64(), GRID)
+    let span = Span { begin: e.edge, end: end.min(e.stop ?? end) }
+    e.edge = end
+    if e.halted || !span.begin.lt(span.end) { return }
+    let found = e.song.query_within(span, BLOCK_BUDGET)
+    if found.too_dense {
+        e.halted = true
+        e.complain("this song has too many events at once, so it is stopped")
+        return
+    }
+    if found.bad_note is .Some(id) { e.complain("`${e.song.word(id)}` is not a note") }
+    if found.bad_scale is .Some(id) { e.complain("`${e.song.word(id)}` is not a scale, like `C:minor`") }
+    for h in found.haps {
+        if !h.starts() { continue }
+        let whole = h.extent()
+        let ahead = (whole.begin.to_f64() - from) / e.song.cps * RATE.to_f64()
+        let wait = std.num.min(ahead.to_u64(), count - 1)
+        let seconds = whole.length().to_f64() / e.song.cps
+        if h.value is .Sound(c) {
+            e.start(c, wait, seconds)
+            if h.to > h.from && e.glows.len() < 512 {
+                let begin = e.frames + wait
+                let shown = std.f64.max(seconds, 0.06) * RATE.to_f64()
+                e.glows.push(Glow { from: h.from, to: h.to, begin, end: begin + shown.to_u64() })
+            }
+        } else {
+            e.complain("this pattern has no sound; wrap it in `s(...)` or `note(...)`")
+        }
+    }
+}
+
+priv fn Engine.complain(mut e: Engine, move what: str) {
+    if e.trouble is .None { e.trouble = .Some(move what) }
+}
+
+/// A free voice, or else the one that has played longest.
+priv fn Engine.pick_voice(e: Engine) -> u64 {
+    let oldest: u64 = 0
+    for i in 0..VOICES {
+        if !e.voices[i].active { return i }
+        if e.voices[i].age > e.voices[oldest].age { oldest = i }
+    }
+    oldest
+}
+
+priv fn midi_hz(note: f64) -> f64 { 440.0 * std.f64.exp2((note - 69.0) / 12.0) }
+
+/// A control as `f32`, kept finite and inside `lo..=hi`.
+priv fn bounded(c: Controls, slot: u64, fallback: f64, lo: f64, hi: f64) -> f32 {
+    let x = c.value_or(slot, fallback)
+    std.f64.clamp(if std.f64.is_finite(x) { x } else { fallback }, lo, hi).to_f32()
+}
+
+priv fn optional(c: Controls, slot: u64, lo: f64, hi: f64) -> Option<f32> {
+    if c.has(slot) { .Some(bounded(c, slot, lo, lo, hi)) } else { .None }
+}
+
+priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
+    let name: str = if c.lookup(S) is .Some(id) { e.song.word(id.to_u32()) } else { "triangle" }
+    let .Some(source) = source_named(name) else {
+        e.complain("there is no sound called `$name`")
+        return
+    }
+    e.started += 1
+    let slot = e.pick_voice()
+    let speed = bounded(c, SPEED, 1.0, 0.05, 20.0)
+    let note = bounded(c, NOTE, if source == .Drum { 60.0 } else { 48.0 + c.value_or(N, 0.0) }, -20.0, 135.0)
+    let hz = midi_hz(note.to_f64()).to_f32()
+    let gain = bounded(c, GAIN, 0.8, 0.0, 4.0) * bounded(c, VELOCITY, 1.0, 0.0, 4.0)
+    let (left, right) = audio.equal_power_pan(bounded(c, PAN, 0.5, 0.0, 1.0) * 2.0 - 1.0)
+    let level: f32 = match source {
+        .Osc(shape) => if shape is .Sine | .Tri { 0.42 } else { 0.27 }
+        .Supersaw => 0.34
+        .Noise => 0.22
+        .Pluck => 0.75
+        .Drum => 0.85
+    }
+    // A decay without a sustain level means a sound that dies away.
+    let sustain: f64 = if c.has(DECAY) { 0.0 } else if source == .Pluck { 1.0 } else { 0.6 }
+    let v = Voice {
+        active: true
+        source
+        wait
+        hold: (std.f64.clamp(seconds * c.value_or(CLIP, 1.0), 0.005, 600.0) * RATE.to_f64()).to_u32()
+        hz: hz * speed
+        speed
+        detune: bounded(c, DETUNE, 18.0, 0.0, 60.0)
+        attack: bounded(c, ATTACK, 0.002, 0.001, 60.0)
+        decay: bounded(c, DECAY, 0.05, 0.001, 60.0)
+        sustain: bounded(c, SUSTAIN, sustain, 0.0, 1.0)
+        release: bounded(c, RELEASE, if source == .Pluck { 0.25 } else { 0.02 }, 0.004, 60.0)
+        level: level * gain
+        left
+        right
+        lpf: optional(c, LPF, 20.0, 20_000.0)
+        lpq: bounded(c, LPQ, 0.7, 0.5, 40.0)
+        lpenv: bounded(c, LPENV, 0.0, -8.0, 8.0)
+        hpf: optional(c, HPF, 20.0, 20_000.0)
+        distort: bounded(c, DISTORT, 0.0, 0.0, 20.0)
+        crush: bounded(c, CRUSH, 0.0, 0.0, 16.0)
+        room: bounded(c, ROOM, 0.0, 0.0, 1.0)
+        delay: bounded(c, DELAY, 0.0, 0.0, 1.0)
+        seed: e.started
+    }
+    if source == .Drum && drum_shape(name) is .Some(shape) {
+        // Each variation (`bd:1`, `bd:2`) is tuned higher and rings a little longer.
+        let kind = bounded(c, N, 0.0, 0.0, 24.0)
+        let tune = std.f64.exp2((kind.to_f64() * 2.0 + (note.to_f64() - 60.0)) / 12.0).to_f32() * speed
+        let longer = 1.0 + 0.12 * kind
+        v.drum = DrumShape {
+            hz: shape.hz * tune
+            drop_hz: shape.drop_hz * tune
+            tone_time: optional(c, DECAY, 0.002, 10.0) ?? shape.tone_time * longer
+            noise_time: optional(c, DECAY, 0.002, 10.0) ?? shape.noise_time * longer
+            ..shape
+        }
+        v.drum_hz = v.drum.hz + v.drum.drop_hz
+        v.tone_env = 1.0
+        v.noise_env = 1.0
+        v.hiss.set_params(v.drum.noise_hz * (0.7 + 0.3 * tune), 0.8)
+    }
+    if source == .Supersaw { e.saws[slot] = audio.UnisonSupersaw.new(e.started) }
+    if source == .Pluck {
+        e.plucks[slot].reset()
+        e.plucks[slot].trigger(v.hz, 0.9, 0.0, 0.25, 0.18, 0.62, 0.0, e.started)
+    }
+    if v.hpf is .Some(cut) { v.high.set_params(cut, 0.7) }
+    e.voices[slot] = v
+
+    // The reverb and the delay are shared, so the latest event that sets them wins.
+    if c.has(SIZE) && c.value_or(SIZE, 0.0) != e.room_size {
+        e.room_size = c.value_or(SIZE, 0.0)
+        e.reverb.set_params(bounded(c, SIZE, 2.0, 0.1, 12.0), 12.0, 0.45)
+    }
+    if c.has(DELAY) {
+        e.echo.set_params(bounded(c, DELAYTIME, 0.25, 0.02, 1.3) * 1000.0, bounded(c, DELAYFEEDBACK, 0.5, 0.0, 0.82))
+    }
+}
+
+/// How much a decay with time constant `seconds` leaves after `frames` frames.
+priv fn fade(seconds: f32, frames: f32) -> f32 {
+    let x: f32 = 0.0 - frames / (seconds * RATE_F)
+    audio.fast_exp(x)
+}
+
+/// Attack, decay, sustain and release, as a level in `0..1`. A finished voice gives `.None`.
+priv fn Voice.envelope(v: Voice) -> Option<f32> {
+    let t = v.age.to_f32() / RATE_F
+    let held = v.hold.to_f32() / RATE_F
+    let at = if t < held { t } else { held }
+    let up = if at < v.attack {
+        at / v.attack
+    } else if at < v.attack + v.decay {
+        1.0 - (1.0 - v.sustain) * (at - v.attack) / v.decay
+    } else {
+        v.sustain
+    }
+    if t < held { return .Some(up) }
+    let left = 1.0 - (t - held) / v.release
+    if left <= 0.0 { .None } else { .Some(up * left * left) }
+}
+
+priv fn Voice.step_drum(mut v: Voice) -> Option<f32> {
+    let d = v.drum
+    if v.age % CONTROL_EVERY == 0 {
+        let n = CONTROL_EVERY.to_f32()
+        if v.age > 0 {
+            v.tone_env *= fade(d.tone_time, n)
+            v.noise_env *= fade(d.noise_time, n)
+        }
+        v.drum_hz = d.hz + (v.drum_hz - d.hz) * fade(d.drop_time, n)
+        let tone_left = if d.tone > 0.0 { v.tone_env } else { 0.0 }
+        if tone_left < 0.0004 && v.noise_env < 0.0004 { return .None }
+    }
+    let out: f32 = 0.0
+    if d.tone > 0.0 { out += d.tone * v.tone_env * v.osc.step(.Sine, v.drum_hz, 0.5) }
+    let raw: f32 = 0.0
+    if d.noise > 0.0 { raw += d.noise * audio.rng_bipolar(mut v.seed) }
+    if d.metal > 0.0 {
+        let a = v.metal_a.step(.Pulse, 540.0 * v.speed, 0.5)
+        let b = v.metal_b.step(.Pulse, 800.0 * v.speed, 0.5)
+        raw += d.metal * 0.5 * (a + b * a)
+    }
+    let env = v.noise_env
+    if d.bursts > 0 {
+        // Bursts 10 ms apart, then the tail.
+        let gap: u32 = 480
+        let burst = v.age / gap
+        if burst < d.bursts { env = fade(0.003, (v.age % gap).to_f32()) }
+    }
+    out += env * v.hiss.step(.HighPass, raw)
+    // A very short ramp removes the click of a noise burst that starts at full level.
+    let ramp = if v.age < 24 { v.age.to_f32() / 24.0 } else { 1.0 }
+    .Some(out * ramp)
+}
+
+/// Mixes one frame of every voice into `out`. `i` is the frame's place in the block.
+priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
+    let dry_l: f32 = 0.0
+    let dry_r: f32 = 0.0
+    let room_l: f32 = 0.0
+    let room_r: f32 = 0.0
+    let echo_l: f32 = 0.0
+    let echo_r: f32 = 0.0
+    for k in 0..VOICES {
+        if !e.voices[k].active || i < e.voices[k].wait { continue }
+        let v = e.voices[k]
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        let env: f32 = 1.0
+        if v.source == .Drum {
+            let .Some(x) = v.step_drum() else {
+                e.voices[k].active = false
+                continue
+            }
+            l = x
+            r = x
+        } else {
+            let .Some(level) = v.envelope() else {
+                e.voices[k].active = false
+                continue
+            }
+            env = level
+            match v.source {
+                .Osc(shape) => {
+                    l = v.osc.step(shape, v.hz, 0.5)
+                    r = l
+                }
+                .Supersaw => {
+                    let (a, b) = e.saws[k].step(v.hz, v.detune, 0.8)
+                    l = a
+                    r = b
+                }
+                .Pluck => {
+                    let (a, b) = e.plucks[k].step()
+                    l = 0.5 * (a + b)
+                    r = l
+                }
+                _ => {
+                    l = audio.rng_bipolar(mut v.seed)
+                    r = l
+                }
+            }
+        }
+        // Filters run on one channel: only the supersaw is stereo, and it folds down when filtered.
+        if v.lpf is .Some(cut) {
+            if v.age % CONTROL_EVERY == 0 {
+                let sweep = v.lpenv * fade(v.decay * 0.6 + 0.04, v.age.to_f32())
+                v.low.set_params(audio.clamp_f32(cut * audio.fast_exp2(sweep), 20.0, 20_000.0), v.lpq)
+            }
+            l = v.low.step(.LowPass, 0.5 * (l + r))
+            r = l
+        }
+        if v.hpf is .Some(_) {
+            l = v.high.step(.HighPass, 0.5 * (l + r))
+            r = l
+        }
+        if v.distort > 0.0 {
+            let push = 1.0 + v.distort * 3.0
+            l = audio.tanh7(audio.clamp_f32(l * push, -4.0, 4.0))
+            r = audio.tanh7(audio.clamp_f32(r * push, -4.0, 4.0))
+        }
+        if v.crush >= 1.0 {
+            let steps = audio.fast_exp2(v.crush - 1.0)
+            l = std.f32.round(l * steps) / steps
+            r = std.f32.round(r * steps) / steps
+        }
+        let amp = env * v.level
+        l *= amp * v.left
+        r *= amp * v.right
+        dry_l += l
+        dry_r += r
+        room_l += l * v.room
+        room_r += r * v.room
+        echo_l += l * v.delay
+        echo_r += r * v.delay
+        v.age += 1
+        e.voices[k] = v
+    }
+    let (el, er) = e.echo.step(echo_l, echo_r)
+    let (rl, rr) = e.reverb.step(room_l + el * 0.15, room_r + er * 0.15, false)
+    out.push(limit(dry_l + el + rl))
+    out.push(limit(dry_r + er + rr))
+}
+
+/// Leaves quiet sound alone and bends loud peaks so the output never passes 1.
+priv fn limit(x: f32) -> f32 {
+    let size = x.abs()
+    if size <= 0.7 { return x }
+    let over = (size - 0.7) / 0.3
+    let bent = 0.7 + 0.3 * over / (1.0 + over)
+    if x < 0.0 { 0.0 - bent } else { bent }
+}
+
+/// Stereo floats as 16-bit little-endian samples.
+pub fn to_pcm16(samples: [f32], mut out: std.bytes.Bytes) {
+    for x in samples {
+        let v = audio.clamp_f32(x, -1.0, 1.0) * 32767.0
+        out.push_u16_le(v.to_i16().to_u16())
+    }
+}
+
+/// A stereo 16-bit WAV file.
+pub fn to_wav(samples: [f32]) -> std.bytes.Bytes {
+    let out = wav_header((samples.len() * 2).to_u32())
+    to_pcm16(samples, mut out)
+    out
+}
+
+/// The header of a stereo 16-bit WAV file that holds `size` bytes of samples.
+pub fn wav_header(size: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out
+}
+
+/// A finished recording, and the first thing that went wrong while making it.
+pub struct Recording {
+    pub samples: Vec<f32>
+    pub trouble: Option<str>
+}
+
+/// Plays `cycles` cycles from the start, then two seconds while the last notes ring out.
+pub fn record(move song: Song, cycles: u64) -> Recording {
+    let frames = (cycles.to_f64() / song.cps * RATE.to_f64()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity((frames + 2 * RATE) * 2)
+    let e = Engine.new(move song)
+    e.stop = .Some(Time.int(cycles.to_i64()))
+    e.render(mut out, frames + 2 * RATE)
+    Recording { samples: move out, trouble: e.trouble.clone() }
+}

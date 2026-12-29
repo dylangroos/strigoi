@@ -1,0 +1,178 @@
+/// What a pattern carries: plain numbers and words, or a set of sound controls.
+namespace strigoi
+
+/// Every control a sound can take, in slot order. `Controls` stores one number per name; `s` stores
+/// a word id.
+pub const CONTROL_NAMES: [str; 24] = [
+    "s", "n", "note", "gain", "velocity", "pan", "lpf", "lpq", "hpf", "attack", "decay", "sustain",
+    "release", "room", "size", "delay", "delaytime", "delayfeedback", "distort", "crush", "clip",
+    "speed", "detune", "lpenv",
+]
+
+pub const S: u64 = 0
+pub const N: u64 = 1
+pub const NOTE: u64 = 2
+pub const GAIN: u64 = 3
+pub const VELOCITY: u64 = 4
+pub const PAN: u64 = 5
+pub const LPF: u64 = 6
+pub const LPQ: u64 = 7
+pub const HPF: u64 = 8
+pub const ATTACK: u64 = 9
+pub const DECAY: u64 = 10
+pub const SUSTAIN: u64 = 11
+pub const RELEASE: u64 = 12
+pub const ROOM: u64 = 13
+pub const SIZE: u64 = 14
+pub const DELAY: u64 = 15
+pub const DELAYTIME: u64 = 16
+pub const DELAYFEEDBACK: u64 = 17
+pub const DISTORT: u64 = 18
+pub const CRUSH: u64 = 19
+pub const CLIP: u64 = 20
+pub const SPEED: u64 = 21
+pub const DETUNE: u64 = 22
+pub const LPENV: u64 = 23
+
+/// The slot for a control name or one of its short names.
+pub fn control_slot(name: str) -> Option<u64> {
+    let full = match name {
+        "sound" => "s"
+        "cutoff" | "ctf" | "lp" => "lpf"
+        "resonance" => "lpq"
+        "hcutoff" | "hp" => "hpf"
+        "att" => "attack"
+        "dec" => "decay"
+        "sus" => "sustain"
+        "rel" => "release"
+        "roomsize" | "rsize" => "size"
+        "delayt" | "dt" => "delaytime"
+        "delayfb" | "dfb" => "delayfeedback"
+        "dist" => "distort"
+        "legato" => "clip"
+        "lpe" => "lpenv"
+        "vel" => "velocity"
+        _ => name
+    }
+    for i in 0..CONTROL_NAMES.len() {
+        if CONTROL_NAMES[i] == full { return .Some(i) }
+    }
+    .None
+}
+
+/// A set of control values; unset controls stay absent so the engine can use its defaults.
+@derive(Copy, Eq)
+pub struct Controls {
+    priv set: u32 = 0
+    priv values: [f64; 24] = [0.0; 24]
+}
+
+pub fn Controls.has(c: Controls, slot: u64) -> bool { (c.set >> slot.to_u32()) & 1 == 1 }
+
+pub fn Controls.lookup(c: Controls, slot: u64) -> Option<f64> {
+    if c.has(slot) { .Some(c.values[slot]) } else { .None }
+}
+
+pub fn Controls.value_or(c: Controls, slot: u64, fallback: f64) -> f64 {
+    if c.has(slot) { c.values[slot] } else { fallback }
+}
+
+pub fn Controls.put(mut c: Controls, slot: u64, value: f64) {
+    let one: u32 = 1
+    c.set |= one << slot.to_u32()
+    c.values[slot] = value
+}
+
+pub fn Controls.unset(mut c: Controls, slot: u64) {
+    let one: u32 = 1
+    c.set &= ~(one << slot.to_u32())
+    c.values[slot] = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Value {
+    Num(f64)
+    /// An index into the song's words.
+    Word(u32)
+    Sound(Controls)
+}
+
+/// `c`, `eb3`, `f#4` or `cs2` as a MIDI number. The octave defaults to 3, and `c4` is 60.
+pub fn parse_note(name: str) -> Option<f64> {
+    if name.len() == 0 { return .None }
+    let letter = name.byte(0) | 32
+    let base: i64 = match letter {
+        'c' => 0
+        'd' => 2
+        'e' => 4
+        'f' => 5
+        'g' => 7
+        'a' => 9
+        'b' => 11
+        _ => return .None
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        match name.byte(i) {
+            '#' | 's' => base += 1
+            'b' | 'f' => base -= 1
+            _ => break
+        }
+        i += 1
+    }
+    let octave: i64 = 3
+    if i < name.len() {
+        octave = std.num.parse_i64(name[i..]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+        if octave < -1 || octave > 10 { return .None }
+    }
+    .Some((base + (octave + 1) * 12).to_f64())
+}
+
+priv fn scale_steps(name: str) -> Option<Vec<f64>> {
+    .Some(match name {
+        "major" | "ionian" => [0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0]
+        "minor" | "aeolian" => [0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0]
+        "dorian" => [0.0, 2.0, 3.0, 5.0, 7.0, 9.0, 10.0]
+        "phrygian" => [0.0, 1.0, 3.0, 5.0, 7.0, 8.0, 10.0]
+        "lydian" => [0.0, 2.0, 4.0, 6.0, 7.0, 9.0, 11.0]
+        "mixolydian" => [0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 10.0]
+        "locrian" => [0.0, 1.0, 3.0, 5.0, 6.0, 8.0, 10.0]
+        "harmonic minor" => [0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 11.0]
+        "melodic minor" => [0.0, 2.0, 3.0, 5.0, 7.0, 9.0, 11.0]
+        "pentatonic" | "major pentatonic" => [0.0, 2.0, 4.0, 7.0, 9.0]
+        "minor pentatonic" => [0.0, 3.0, 5.0, 7.0, 10.0]
+        "blues" | "minor blues" => [0.0, 3.0, 5.0, 6.0, 7.0, 10.0]
+        "whole tone" => [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+        "chromatic" => [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+        _ => return .None
+    })
+}
+
+/// The MIDI number of a scale degree, where `scale` reads `C4:minor` or `D:minor:pentatonic`.
+pub fn scale_note(scale: str, degree: f64) -> Option<f64> {
+    let colon = scale.find(":") catch { NotFound {} => return .None }
+    let root = parse_note(scale[..colon])?
+    let mode = scale[colon + 1..].clone()
+    let steps = scale_steps(mode.replace(":", " "))?
+    let count = steps.len().to_f64()
+    let whole = std.f64.floor(degree)
+    let octave = std.f64.floor(whole / count)
+    let index = (whole - octave * count).to_u64()
+    .Some(root + octave * 12.0 + steps[index])
+}
+
+test "note names" {
+    assert parse_note("c4") == .Some(60.0)
+    assert parse_note("eb") == .Some(51.0)
+    assert parse_note("f#2") == .Some(42.0)
+    assert parse_note("h2") == .None
+    assert parse_note("c99999999999999999999") == .None
+}
+
+test "scale degrees wrap by octave" {
+    assert scale_note("C4:minor", 2.0) == .Some(63.0)
+    assert scale_note("C4:minor", 7.0) == .Some(72.0)
+    assert scale_note("C4:minor", -1.0) == .Some(58.0)
+    assert scale_note("A:minor:pentatonic", 1.0) == .Some(60.0)
+    assert scale_note("C:nonsense", 1.0) == .None
+}

@@ -1,0 +1,748 @@
+/// The song language: a small part of JavaScript's syntax, so many Strudel songs run unchanged.
+///
+///   setcpm(120/4)
+///   drums: s("bd*4, ~ cp, hh*8").gain(.8)
+///   $: note("<c2 eb2>(3,8)").s("sawtooth").lpf(sine.range(200, 2000).slow(4))
+///
+/// Every labelled line plays at once; `_drums:` mutes one. Without labels, the last value plays.
+namespace strigoi
+
+@derive(Copy, Eq)
+priv enum Mark { Number, Quoted, Name, Symbol, Arrow, End }
+
+/// A token covers `from..to` of the text; for a quoted string that is the part inside the quotes.
+@derive(Copy)
+priv struct Token {
+    mark: Mark
+    from: u64
+    to: u64
+    /// The quote of a string or the byte of a symbol.
+    symbol: u8 = 0
+    /// First on its line.
+    leads: bool = false
+}
+
+/// A value while a song runs.
+priv enum Val {
+    Nothing
+    Number(f64)
+    /// Single-quoted text.
+    Text(str)
+    Pattern(Pat)
+    List(Vec<Val>)
+    /// `x => body`: the parameter name, and the token where the body starts.
+    Lambda { param: str, body: u64 }
+    /// A method waiting for its pattern, such as `fast(2)` in `.every(4, fast(2))`.
+    Partial { name: str, args: Vec<Val> }
+}
+
+priv struct Binding { name: str, val: Val }
+
+priv struct Reader {
+    src: str
+    tokens: Vec<Token>
+    at: u64 = 0
+    env: Vec<Binding> = []
+    depth: u64 = 0
+}
+
+priv const MAX_CALLS: u64 = 60
+
+/// Runs a song text.
+pub fn eval(src: str) -> Song fails { Problem } {
+    let s = Song.new()
+    let r = Reader { src: src.clone(), tokens: tokenize(src)? }
+    let parts: Vec<Pat> = []
+    let last: Option<Pat> = .None
+    let labelled = false
+    while r.tokens[r.at].mark != .End {
+        if r.take(';') { continue }
+        let muted = false
+        let label = false
+        if r.tokens[r.at].mark == .Name && r.is_symbol_at(r.at + 1, ':') {
+            let name = r.text_at(r.at)
+            muted = name.starts_with("_") || name.ends_with("_")
+            label = true
+            labelled = true
+            r.at += 2
+        }
+        if !label && r.tokens[r.at].mark == .Name && (r.text_at(r.at) is "let" | "const" | "var") {
+            r.at += 1
+            let name = r.expect_name()?
+            r.expect('=')?
+            let val = expression(mut r, mut s)?
+            r.env.push(Binding { name, val: move val })
+        } else {
+            let from = r.here()
+            let val = expression(mut r, mut s)?
+            if !(val is .Nothing) {
+                let pat = to_pat(mut s, val, from)?
+                if label && !muted { parts.push(pat) }
+                if !label { last = .Some(pat) }
+            }
+        }
+        let next = r.tokens[r.at]
+        if next.mark != .End && !next.leads && !r.is_symbol_at(r.at, ';') {
+            fail Problem { at: next.from, what: "unexpected ${r.shown()}" }
+        }
+    }
+    s.root = if labelled { s.stack(parts) } else { last ?? s.silence() }
+    if s.is_full() { fail Problem { at: 0, what: "this song makes too many patterns" } }
+    s
+}
+
+/// The line and column of a byte offset, both counted from 1.
+pub fn line_column(src: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, src.len()) {
+        if src.byte(i) == '\n' {
+            line += 1
+            column = 1
+        } else if src.is_char_boundary(i) {
+            column += 1
+        }
+    }
+    (line, column)
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128
+}
+
+priv fn tokenize(src: str) -> Vec<Token> fails { Problem } {
+    let out: Vec<Token> = []
+    // Some editors start a file with an invisible byte-order mark.
+    let i: u64 = if src.starts_with("\u{feff}") { 3 } else { 0 }
+    let n = src.len()
+    let leads = true
+    while i < n {
+        let c = src.byte(i)
+        let next: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        if c == '\n' {
+            leads = true
+            i += 1
+            continue
+        }
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if c == '/' && next == '/' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let close = src.find_from("*/", i + 2) catch {
+                _ => fail Problem { at: i, what: "this comment never ends" }
+            }
+            i = close + 2
+            continue
+        }
+        let from = i
+        if c == '"' || c == '\'' || c == '`' {
+            i += 1
+            while i < n && src.byte(i) != c {
+                if src.byte(i) == '\n' && c != '`' { break }
+                i += 1
+            }
+            if i >= n || src.byte(i) != c { fail Problem { at: from, what: "this string never ends" } }
+            out.push(Token { mark: .Quoted, from: from + 1, to: i, symbol: c, leads })
+            i += 1
+        } else if is_digit(c) || (c == '.' && is_digit(next)) {
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            out.push(Token { mark: .Number, from, to: i, leads })
+        } else if is_name_byte(c) {
+            while i < n && is_name_byte(src.byte(i)) { i += 1 }
+            out.push(Token { mark: .Name, from, to: i, leads })
+        } else if c == '=' && next == '>' {
+            i += 2
+            out.push(Token { mark: .Arrow, from, to: i, leads })
+        } else {
+            i += 1
+            out.push(Token { mark: .Symbol, from, to: i, symbol: c, leads })
+        }
+        leads = false
+    }
+    out.push(Token { mark: .End, from: n, to: n, leads: true })
+    out
+}
+
+priv fn Reader.here(r: Reader) -> u64 { r.tokens[r.at].from }
+
+priv fn Reader.text_at(r: Reader, i: u64) -> str {
+    let t = r.tokens[i]
+    r.src[t.from..t.to].clone()
+}
+
+priv fn Reader.shown(r: Reader) -> str {
+    if r.tokens[r.at].mark == .End { "end of the song" } else { "`${r.text_at(r.at)}`" }
+}
+
+priv fn Reader.is_symbol_at(r: Reader, i: u64, c: u8) -> bool {
+    i < r.tokens.len() && r.tokens[i].mark == .Symbol && r.tokens[i].symbol == c
+}
+
+priv fn Reader.take(mut r: Reader, c: u8) -> bool {
+    if !r.is_symbol_at(r.at, c) { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.expect(mut r: Reader, c: u8) fails { Problem } {
+    if !r.take(c) {
+        let want = std.text.from_utf8_slice([c]) ?? ""
+        fail Problem { at: r.here(), what: "expected `$want` but found ${r.shown()}" }
+    }
+}
+
+priv fn Reader.expect_name(mut r: Reader) -> str fails { Problem } {
+    if r.tokens[r.at].mark != .Name {
+        fail Problem { at: r.here(), what: "expected a name but found ${r.shown()}" }
+    }
+    r.at += 1
+    r.text_at(r.at - 1)
+}
+
+priv fn expression(mut r: Reader, mut s: Song) -> Val fails { Problem } {
+    if r.depth >= MAX_CALLS { fail Problem { at: r.here(), what: "this is nested too deeply" } }
+    r.depth += 1
+    let left = product(mut r, mut s)?
+    loop {
+        // A sign that starts a line belongs to the next statement.
+        if r.tokens[r.at].leads { break }
+        let from = r.here()
+        if r.take('+') {
+            let right = product(mut r, mut s)?
+            left = arithmetic(mut s, .Add, move left, move right, from)?
+        } else if r.take('-') {
+            let right = product(mut r, mut s)?
+            left = arithmetic(mut s, .Sub, move left, move right, from)?
+        } else {
+            break
+        }
+    }
+    r.depth -= 1
+    left
+}
+
+priv fn product(mut r: Reader, mut s: Song) -> Val fails { Problem } {
+    let left = unary(mut r, mut s)?
+    loop {
+        let from = r.here()
+        if r.take('*') {
+            let right = unary(mut r, mut s)?
+            left = arithmetic(mut s, .Mul, move left, move right, from)?
+        } else if r.take('/') {
+            let right = unary(mut r, mut s)?
+            left = arithmetic(mut s, .Div, move left, move right, from)?
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn arithmetic(mut s: Song, op: Join, move a: Val, move b: Val, at: u64) -> Val fails { Problem } {
+    if a is .Number(x) && b is .Number(y) { return .Number(join_nums(op, x, y)) }
+    let left = to_pat(mut s, a, at)?
+    let right = to_pat(mut s, b, at)?
+    .Pattern(s.join(op, left, right))
+}
+
+priv fn unary(mut r: Reader, mut s: Song) -> Val fails { Problem } {
+    let from = r.here()
+    let negative = false
+    while r.take('-') { negative = !negative }
+    let val = postfix(mut r, mut s)?
+    if negative { arithmetic(mut s, .Sub, .Number(0.0), move val, from)? } else { val }
+}
+
+priv fn postfix(mut r: Reader, mut s: Song) -> Val fails { Problem } {
+    let val = primary(mut r, mut s)?
+    while r.take('.') {
+        let at = r.here()
+        let name = r.expect_name()?
+        r.expect('(')?
+        let args = arguments(mut r, mut s, ')')?
+        val = method(mut r, mut s, move val, name, args, at)?
+    }
+    val
+}
+
+priv fn arguments(mut r: Reader, mut s: Song, close: u8) -> Vec<Val> fails { Problem } {
+    let args: Vec<Val> = []
+    loop {
+        if r.take(close) { break }
+        args.push(expression(mut r, mut s)?)
+        if !r.take(',') {
+            r.expect(close)?
+            break
+        }
+    }
+    args
+}
+
+/// Steps over a lambda body without running it.
+priv fn Reader.skip_body(mut r: Reader) {
+    let depth: u64 = 0
+    let first = r.at
+    loop {
+        let t = r.tokens[r.at]
+        if t.mark == .End { break }
+        if depth == 0 && r.at > first && t.leads && t.symbol != '.' { break }
+        if t.mark == .Symbol {
+            match t.symbol {
+                '(' | '[' => depth += 1
+                ')' | ']' => {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                ',' | ';' => if depth == 0 { break }
+                _ => ()
+            }
+        }
+        r.at += 1
+    }
+}
+
+priv fn primary(mut r: Reader, mut s: Song) -> Val fails { Problem } {
+    let t = r.tokens[r.at]
+    let from = t.from
+    match t.mark {
+        .Number => {
+            let x = read_number(r.text_at(r.at)) catch {
+                _ => fail Problem { at: from, what: "${r.shown()} is not a number" }
+            }
+            r.at += 1
+            return .Number(x)
+        }
+        .Quoted => {
+            r.at += 1
+            if t.symbol == '\'' { return .Text(r.src[t.from..t.to].clone()) }
+            return .Pattern(s.mini_in(r.src, t.from, t.to)?)
+        }
+        .Name => {
+            let name = r.text_at(r.at)
+            r.at += 1
+            if r.tokens[r.at].mark == .Arrow {
+                r.at += 1
+                let body = r.at
+                r.skip_body()
+                return .Lambda { param: name, body }
+            }
+            if r.take('(') {
+                let args = arguments(mut r, mut s, ')')?
+                return call(mut r, mut s, name, args, from)?
+            }
+            return lookup(r, mut s, name, from)?
+        }
+        .Symbol => {
+            // `(x) => body`
+            if t.symbol == '(' && r.tokens[r.at + 1].mark == .Name && r.is_symbol_at(r.at + 2, ')')
+                && r.tokens[r.at + 3].mark == .Arrow {
+                let param = r.text_at(r.at + 1)
+                r.at += 4
+                let body = r.at
+                r.skip_body()
+                return .Lambda { param, body }
+            }
+            if r.take('(') {
+                let val = expression(mut r, mut s)?
+                r.expect(')')?
+                return val
+            }
+            if r.take('[') { return .List(arguments(mut r, mut s, ']')?) }
+        }
+        _ => ()
+    }
+    fail Problem { at: from, what: "unexpected ${r.shown()}" }
+}
+
+priv fn lookup(r: Reader, mut s: Song, name: str, at: u64) -> Val fails { Problem } {
+    let i = r.env.len()
+    while i > 0 {
+        i -= 1
+        if r.env[i].name == name { return r.env[i].val.clone() }
+    }
+    let wave: Wave = match name {
+        "silence" => return .Pattern(s.silence())
+        "sine" => .Sine
+        "cosine" => .Cosine
+        "saw" => .Saw
+        "isaw" => .ISaw
+        "tri" => .Tri
+        "square" => .Square
+        "rand" => .Rand
+        "perlin" => .Perlin
+        _ => {
+            if method_size(name) is .Some(_) { return .Partial { name: name.clone(), args: [] } }
+            fail Problem { at, what: "`$name` is not defined" }
+        }
+    }
+    .Pattern(s.signal(wave))
+}
+
+priv fn to_pat(mut s: Song, val: Val, at: u64) -> Pat fails { Problem } {
+    match val {
+        .Number(x) => s.atom(.Num(x), at, at)
+        .Text(t) => {
+            let id = s.word_id(t)
+            s.atom(.Word(id), at, at)
+        }
+        .Pattern(p) => p
+        .List(items) => {
+            let pats: Vec<Pat> = []
+            for x in items { pats.push(to_pat(mut s, x, at)?) }
+            s.seq(pats)
+        }
+        .Nothing => fail Problem { at, what: "this has no value to play" }
+        .Lambda { .. } | .Partial { .. } => fail Problem { at, what: "expected a pattern but found a function" }
+    }
+}
+
+priv fn to_number(s: Song, val: Val, at: u64) -> f64 fails { Problem } {
+    match val {
+        .Number(x) => return x
+        .Pattern(p) => if s.constant(p) is .Some(x) { return x }
+        _ => ()
+    }
+    fail Problem { at, what: "this needs a plain number" }
+}
+
+/// Runs a function value on a pattern.
+priv fn apply(mut r: Reader, mut s: Song, f: Val, x: Pat, at: u64) -> Pat fails { Problem } {
+    match f {
+        .Lambda { param, body } => {
+            if r.depth >= MAX_CALLS { fail Problem { at, what: "this is nested too deeply" } }
+            let back = r.at
+            let count = r.env.len()
+            r.env.push(Binding { name: param.clone(), val: .Pattern(x) })
+            r.at = body
+            let val = expression(mut r, mut s)?
+            let from = r.tokens[body].from
+            r.at = back
+            r.env.truncate(count)
+            to_pat(mut s, val, from)?
+        }
+        .Partial { name, args } => {
+            let val = method(mut r, mut s, .Pattern(x), name, args, at)?
+            to_pat(mut s, val, at)?
+        }
+        _ => fail Problem { at, what: "this needs a function, like `x => x.fast(2)`" }
+    }
+}
+
+/// How many arguments a method needs when it is written as a function of its pattern.
+priv fn method_size(name: str) -> Option<u64> {
+    match name {
+        "rev" | "degrade" | "palindrome" | "floor" => .Some(0)
+        "fast" | "slow" | "early" | "late" | "ply" | "iter" | "segment" | "seg" | "repeatCycles" | "degradeBy" | "hurry"
+            | "add" | "sub" | "mul" | "div" | "struct" | "mask" | "scale" | "transpose" | "jux"
+            | "sometimes" | "often" | "rarely" | "adsr" => .Some(1)
+        "range" | "every" | "firstOf" | "lastOf" | "off" | "euclid" | "sometimesBy" | "chunk" => .Some(2)
+        "echo" | "euclidRot" => .Some(3)
+        _ => .None
+    }
+}
+
+/// A call without a receiver: `s("bd")`, `stack(a, b)`, `setcpm(30)` or `fast(2)`.
+priv fn call(mut r: Reader, mut s: Song, name: str, move args: Vec<Val>, at: u64) -> Val fails { Problem } {
+    match name {
+        "setcpm" | "setCpm" | "setcps" | "setCps" => {
+            if args.len() != 1 { fail Problem { at, what: "`$name` takes one number" } }
+            let x = to_number(s, args[0], at)?
+            let cps = if name is "setcpm" | "setCpm" { x / 60.0 } else { x }
+            if !(cps >= 0.001 && cps <= 20.0) { fail Problem { at, what: "this tempo is out of range" } }
+            s.cps = cps
+            return .Nothing
+        }
+        "stack" => {
+            let pats = to_pats(mut s, args, at)?
+            return .Pattern(s.stack(pats))
+        }
+        "cat" | "slowcat" => {
+            let pats = to_pats(mut s, args, at)?
+            return .Pattern(s.cat(pats))
+        }
+        "seq" | "sequence" | "fastcat" => {
+            let pats = to_pats(mut s, args, at)?
+            return .Pattern(s.seq(pats))
+        }
+        "arrange" => return arrange(mut s, args, at)?
+        "irand" => {
+            if args.len() != 1 { fail Problem { at, what: "`irand` takes one number" } }
+            let top = to_pat(mut s, args[0], at)?
+            let noise = s.signal(.Rand)
+            let scaled = s.join(.Mul, noise, top)
+            return .Pattern(s.floor(scaled))
+        }
+        "samples" => fail Problem { at, what: "sample packs are not supported yet; see the built-in sounds" }
+        _ => ()
+    }
+    if control_slot(name) is .Some(slot) {
+        if args.len() != 1 { fail Problem { at, what: "`$name` takes one pattern" } }
+        let pat = to_pat(mut s, args[0], at)?
+        return .Pattern(s.control(slot, pat))
+    }
+    if method_size(name) is .Some(size) {
+        // `fast(2, x)` runs now, and `fast(2)` waits for its pattern.
+        if args.len() == size + 1 {
+            let last = args.pop() catch { _ => fail Problem { at, what: "a pattern is missing here" } }
+            return method(mut r, mut s, move last, name, args, at)?
+        }
+        return .Partial { name: name.clone(), args: move args }
+    }
+    if lookup(r, mut s, name, at)? is .Lambda { param, body } {
+        if args.len() != 1 { fail Problem { at, what: "`$name` takes one argument" } }
+        let x = to_pat(mut s, args[0], at)?
+        return .Pattern(apply(mut r, mut s, .Lambda { param, body }, x, at)?)
+    }
+    fail Problem { at, what: "`$name` is not a function" }
+}
+
+priv fn to_pats(mut s: Song, vals: Vec<Val>, at: u64) -> Vec<Pat> fails { Problem } {
+    let pats: Vec<Pat> = []
+    for v in vals { pats.push(to_pat(mut s, v, at)?) }
+    pats
+}
+
+/// `arrange([4, a], [8, b])`: `a` for four cycles, then `b` for eight.
+priv fn arrange(mut s: Song, sections: Vec<Val>, at: u64) -> Val fails { Problem } {
+    let pats: Vec<Pat> = []
+    let weights: Vec<Time> = []
+    let total: f64 = 0.0
+    for section in sections {
+        if section is .List(pair) && pair.len() == 2 {
+            let cycles = to_number(s, pair[0], at)?
+            if cycles <= 0.0 { fail Problem { at, what: "a section needs at least one cycle" } }
+            let pat = to_pat(mut s, pair[1], at)?
+            pats.push(s.fast(pat, cycles))
+            weights.push(Time.from_f64(cycles))
+            total += cycles
+        } else {
+            fail Problem { at, what: "a section looks like `[4, pattern]`" }
+        }
+    }
+    let all = s.weighted(pats, weights)
+    .Pattern(s.slow(all, total))
+}
+
+/// Applies `f` to the half of `x` picked at random with probability `amount`.
+priv fn sometimes(mut r: Reader, mut s: Song, x: Pat, amount: Pat, f: Val, at: u64) -> Pat fails { Problem } {
+    let (kept, dropped) = s.split_at_random(x, amount)
+    let changed = apply(mut r, mut s, f, dropped, at)?
+    s.stack([kept, changed])
+}
+
+priv fn method(
+    mut r: Reader,
+    mut s: Song,
+    move target: Val,
+    name: str,
+    args: Vec<Val>,
+    at: u64,
+) -> Val fails { Problem } {
+    let x = to_pat(mut s, target, at)?
+    if control_slot(name) is .Some(slot) {
+        if args.len() == 0 { return .Pattern(s.control(slot, x)) }
+        if args.len() > 1 { fail Problem { at, what: "`$name` takes one pattern" } }
+        let arg = to_pat(mut s, args[0], at)?
+        let control = s.control(slot, arg)
+        return .Pattern(s.join(.Set, x, control))
+    }
+    // Display and routing calls from Strudel change nothing here.
+    if name is "scope" | "_scope" | "pianoroll" | "_pianoroll" | "punchcard" | "_punchcard" | "color"
+        | "log" | "orbit" | "bank" | "analyze" { return .Pattern(x) }
+    if name is "layer" | "superimpose" {
+        let pats: Vec<Pat> = []
+        if name == "superimpose" { pats.push(x) }
+        for f in args { pats.push(apply(mut r, mut s, f, x, at)?) }
+        return .Pattern(s.stack(pats))
+    }
+    if name == "stack" {
+        let pats: Vec<Pat> = [x]
+        for a in args { pats.push(to_pat(mut s, a, at)?) }
+        return .Pattern(s.stack(pats))
+    }
+    let .Some(size) = method_size(name) else { fail Problem { at, what: "`.$name` is not supported" } }
+    let optional_turn = name == "euclid" && args.len() == 3
+    if args.len() != size && !optional_turn {
+        fail Problem { at, what: "`.$name` takes $size argument${if size == 1 { "" } else { "s" }}" }
+    }
+    let warp: Option<Warp> = match name {
+        "fast" => .Some(.Fast)
+        "slow" => .Some(.Slow)
+        "early" => .Some(.Early)
+        "late" => .Some(.Late)
+        "ply" => .Some(.Ply)
+        "iter" => .Some(.Iter)
+        "segment" | "seg" => .Some(.Segment)
+        "repeatCycles" => .Some(.RepeatCycles)
+        _ => .None
+    }
+    if warp is .Some(op) {
+        let amount = to_pat(mut s, args[0], at)?
+        return .Pattern(s.warp(op, x, amount))
+    }
+    let join: Option<Join> = match name {
+        "add" => .Some(.Add)
+        "sub" => .Some(.Sub)
+        "mul" => .Some(.Mul)
+        "div" => .Some(.Div)
+        _ => .None
+    }
+    if join is .Some(op) {
+        let right = to_pat(mut s, args[0], at)?
+        return .Pattern(s.join(op, x, right))
+    }
+    .Pattern(match name {
+        "rev" => s.rev(x)
+        "floor" => s.floor(x)
+        "palindrome" => {
+            let back = s.rev(x)
+            s.switch_every(2, 1, back, x)
+        }
+        "degrade" => {
+            let half = s.num(0.5)
+            s.split_at_random(x, half).0
+        }
+        "degradeBy" => {
+            let amount = to_pat(mut s, args[0], at)?
+            s.split_at_random(x, amount).0
+        }
+        "transpose" => {
+            let by = to_pat(mut s, args[0], at)?
+            let note = s.control(NOTE, by)
+            s.join(.Add, x, note)
+        }
+        "hurry" => {
+            let by = to_pat(mut s, args[0], at)?
+            let faster = s.warp(.Fast, x, by)
+            let speed = s.control(SPEED, by)
+            s.join(.Mul, faster, speed)
+        }
+        "struct" => {
+            let gate = to_pat(mut s, args[0], at)?
+            s.gated(x, gate)
+        }
+        "mask" => {
+            let gate = to_pat(mut s, args[0], at)?
+            s.mask(x, gate)
+        }
+        "euclid" | "euclidRot" => {
+            let pulses = to_pat(mut s, args[0], at)?
+            let steps = to_pat(mut s, args[1], at)?
+            let turn = if args.len() == 3 { to_pat(mut s, args[2], at)? } else { s.num(0.0) }
+            s.euclid(x, pulses, steps, turn)
+        }
+        "scale" => {
+            let scale = to_pat(mut s, args[0], at)?
+            s.scale(x, scale)
+        }
+        "adsr" => adsr(mut s, x, args[0], at)?
+        "range" => {
+            let lo = to_pat(mut s, args[0], at)?
+            let hi = to_pat(mut s, args[1], at)?
+            let width = s.join(.Sub, hi, lo)
+            let scaled = s.join(.Mul, x, width)
+            s.join(.Add, scaled, lo)
+        }
+        "every" | "firstOf" | "lastOf" => {
+            let n = to_number(s, args[0], at)?.to_i64()
+            if n < 1 { fail Problem { at, what: "`.$name` needs a count of at least 1" } }
+            let changed = apply(mut r, mut s, args[1], x, at)?
+            s.switch_every(n, if name == "lastOf" { n - 1 } else { 0 }, changed, x)
+        }
+        "chunk" => {
+            // Each cycle plays `n` times, and a different `n`th of it is changed every time.
+            let n = to_number(s, args[0], at)?.to_i64()
+            if n < 1 || n > 64 { fail Problem { at, what: "`.chunk` needs a count from 1 to 64" } }
+            let gates: Vec<Pat> = []
+            let on = s.num(1.0)
+            let off = s.num(0.0)
+            for i in 0..n {
+                let row: Vec<Pat> = Vec.filled(n.to_u64(), off)
+                row[i.to_u64()] = on
+                gates.push(s.seq(row))
+            }
+            let inside = s.cat(gates)
+            let flipped = s.join(.Sub, inside, on)
+            let count = s.num(n.to_f64())
+            let held = s.warp(.RepeatCycles, x, count)
+            let changed = apply(mut r, mut s, args[1], held, at)?
+            let a = s.mask(changed, inside)
+            let b = s.mask(held, flipped)
+            s.stack([a, b])
+        }
+        "jux" => {
+            let changed = apply(mut r, mut s, args[0], x, at)?
+            // The plain copy moves half a turn left and the changed one half a turn right.
+            let half = s.num(0.5)
+            let middle = s.control(PAN, half)
+            let centred = s.join(.Fill, x, middle)
+            let turned = s.join(.Fill, changed, middle)
+            let a = s.join(.Sub, centred, middle)
+            let b = s.join(.Add, turned, middle)
+            s.stack([a, b])
+        }
+        "off" => {
+            let by = to_pat(mut s, args[0], at)?
+            let later = s.warp(.Late, x, by)
+            let changed = apply(mut r, mut s, args[1], later, at)?
+            s.stack([x, changed])
+        }
+        "echo" => {
+            let count = to_number(s, args[0], at)?.to_u64()
+            let gap = to_number(s, args[1], at)?
+            let fade = to_number(s, args[2], at)?
+            if count > 64 { fail Problem { at, what: "`.echo` can repeat 64 times at most" } }
+            let pats: Vec<Pat> = []
+            let level: f64 = 1.0
+            for i in 0..std.num.max(count, 1) {
+                let by = s.num(gap * i.to_f64())
+                let later = s.warp(.Late, x, by)
+                let amount = s.num(level)
+                let quiet = s.control(GAIN, amount)
+                pats.push(s.join(.Set, later, quiet))
+                level *= fade
+            }
+            s.stack(pats)
+        }
+        "sometimesBy" => {
+            let amount = to_pat(mut s, args[0], at)?
+            sometimes(mut r, mut s, x, amount, args[1], at)?
+        }
+        _ => {
+            // `sometimes`, `often` and `rarely`.
+            let amount = s.num(match name {
+                "often" => 0.75
+                "rarely" => 0.25
+                _ => 0.5
+            })
+            sometimes(mut r, mut s, x, amount, args[0], at)?
+        }
+    })
+}
+
+/// `.adsr(".01:.1:.5:.2")` sets attack, decay, sustain and release.
+priv fn adsr(mut s: Song, x: Pat, arg: Val, at: u64) -> Pat fails { Problem } {
+    let text: Option<str> = match arg {
+        .Text(t) => .Some(t.clone())
+        .Pattern(p) => s.constant_word(p)
+        _ => .None
+    }
+    let out = x
+    let slot = ATTACK
+    for piece in (text ?? "").split(":") {
+        let v = read_number(piece) catch {
+            _ => fail Problem { at, what: "`.adsr` needs four numbers, like \".01:.1:.5:.2\"" }
+        }
+        if slot > RELEASE { break }
+        let amount = s.num(v)
+        let control = s.control(slot, amount)
+        out = s.join(.Set, out, control)
+        slot += 1
+    }
+    out
+}

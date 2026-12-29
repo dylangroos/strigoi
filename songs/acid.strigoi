@@ -1,0 +1,14 @@
+// A squelchy line over a broken beat.
+setcpm(130/4)
+
+drums: stack(
+  s("bd [~ bd] ~ [bd ~]"),
+  s("~ sd ~ sd:1").room(.15),
+  s("hh*8").gain("[.5 .25]*4"),
+  s("~ ~ ~ [~ oh]").gain(.5),
+).every(4, x => x.ply("<1 2>"))
+
+acid: note("<c2 [c2 eb2]> c3 [~ c2] <g1 bb1> c2 [eb2 c2] ~ f2")
+  .s("saw").lpf(perlin.range(180, 900).slow(3)).lpq(14).lpenv(2.5)
+  .decay(.14).distort(.6).gain(.5)
+  .delay(.25).delaytime(.1875).delayfeedback(.55)

@@ -1,0 +1,404 @@
+/// The mini-notation: `"bd [hh hh] <sd cp>(3,8)"` becomes a pattern.
+///
+///   a b c      steps share the cycle        [a b]      a group in one step
+///   ~ or -     rest                         <a b c>    one step per cycle
+///   a*2 a/2    faster, slower               a!3        repeat the step
+///   a@3 a _ _  a longer step                a?  a?0.2  drop at random
+///   a, b       at the same time             a | b      pick one each cycle
+///   a(3,8,2)   euclidean rhythm             {a b c}%4  four steps per cycle
+///   bd:3       variation 3                  0 .. 7     0 to 7 in one step
+namespace strigoi
+
+/// Something the song text gets wrong, and the byte where it does.
+@derive(Eq, Show)
+pub struct Problem {
+    pub at: u64
+    pub what: str
+}
+
+priv const MAX_NESTING: u64 = 48
+priv const MAX_REPEAT: u64 = 1024
+
+struct Mini {
+    /// The whole song text, so problems and highlights point into the real file.
+    src: str
+    at: u64
+    end: u64
+    depth: u64 = 0
+}
+
+/// Weighted steps being gathered for one sequence.
+struct Row {
+    pats: Vec<Pat>
+    weights: Vec<Time>
+    /// How many times each step repeats inside its own width.
+    copies: Vec<u64>
+}
+
+/// Turns repeated steps into groups. After this, `copies` no longer matters.
+priv fn Row.settle(mut row: Row, mut s: Song) {
+    for i in 0..row.pats.len() {
+        if row.copies[i] > 1 {
+            row.pats[i] = s.seq(Vec.filled(row.copies[i], row.pats[i]))
+            row.copies[i] = 1
+        }
+    }
+}
+
+/// Repeats a step `more` extra times. Its width becomes its number of copies, and a later `_` or
+/// `@` stretches all copies together, as in Strudel.
+priv fn Row.repeat(mut row: Row, i: u64, more: u64) {
+    row.copies[i] += more
+    row.weights[i] = Time.int(row.copies[i].to_i64())
+}
+
+/// Parses mini-notation on its own.
+pub fn Song.mini(mut s: Song, text: str) -> Pat fails { Problem } {
+    s.mini_in(text, 0, text.len())?
+}
+
+/// Parses the bytes `from..to` of a song text as mini-notation.
+pub fn Song.mini_in(mut s: Song, src: str, from: u64, to: u64) -> Pat fails { Problem } {
+    let m = Mini { src: src.clone(), at: from, end: to }
+    let pat = parse_stack(mut m, mut s, 0, .Cycle)?
+    if m.at < m.end { fail Problem { at: m.at, what: "unexpected `${m.src[m.at..m.char_end()]}`" } }
+    pat
+}
+
+priv fn Mini.peek(m: Mini) -> u8 { if m.at < m.end { m.src.byte(m.at) } else { 0 } }
+
+priv fn Mini.char_end(m: Mini) -> u64 {
+    let i = m.at + 1
+    while i < m.end && !m.src.is_char_boundary(i) { i += 1 }
+    i
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn Mini.skip_space(mut m: Mini) { while is_space(m.peek()) { m.at += 1 } }
+
+priv fn Mini.take(mut m: Mini, c: u8) -> bool {
+    if m.peek() != c { return false }
+    m.at += 1
+    true
+}
+
+priv fn Mini.expect(mut m: Mini, c: u8, opened: u64, what: str) fails { Problem } {
+    m.skip_space()
+    if !m.take(c) {
+        let at = if m.at < m.end { m.at } else { opened }
+        fail Problem { at, what: what.clone() }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word_byte(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128
+        || c == '#' || c == '_' || c == '.' || c == ':' || c == '-' || c == '^' || c == '\''
+}
+
+/// How a bracket plays its rows.
+@derive(Copy, Eq)
+enum Pace {
+    /// The row fills one cycle.
+    Cycle
+    /// One step per cycle: `<a b c>`.
+    Turns
+    /// A fixed number of steps per cycle: `{a b c}%4`.
+    Steps
+}
+
+/// Rows split by `,` or `|`, up to `close` or the end.
+priv fn parse_stack(mut m: Mini, mut s: Song, close: u8, pace: Pace) -> Pat fails { Problem } {
+    if m.depth >= MAX_NESTING { fail Problem { at: m.at, what: "brackets are nested too deeply" } }
+    m.depth += 1
+    let opened = if m.at > 0 { m.at - 1 } else { 0 }
+    let rows: Vec<Row> = []
+    let split: u8 = 0
+    loop {
+        rows.push(parse_row(mut m, mut s)?)
+        let c = m.peek()
+        if c != ',' && c != '|' { break }
+        if split != 0 && split != c {
+            fail Problem { at: m.at, what: "use brackets to mix `,` and `|`" }
+        }
+        split = c
+        m.at += 1
+    }
+    if close != 0 {
+        let name: str = match close {
+            ']' => "this `[` has no matching `]`"
+            '>' => "this `<` has no matching `>`"
+            _ => "this `{` has no matching `}`"
+        }
+        m.expect(close, opened, name)?
+    }
+    m.depth -= 1
+    let per_cycle: Option<Pat> = .None
+    if pace == .Steps && m.take('%') { per_cycle = .Some(parse_factor(mut m, mut s)?) }
+    let pats: Vec<Pat> = []
+    // Without `%`, every row of `{a b, c d e}` moves at the first row's pace.
+    let base = if rows.len() > 0 { row_width(rows[0]) } else { Time.int(1) }
+    for row in rows {
+        let width = row_width(row)
+        let pat = s.weighted(row.pats, row.weights)
+        pats.push(match pace {
+            .Cycle => pat
+            .Turns => s.slow(pat, width.to_f64())
+            .Steps => match per_cycle {
+                .Some(steps) => {
+                    let slowed = s.slow(pat, width.to_f64())
+                    s.warp(.Fast, slowed, steps)
+                }
+                .None => s.fast(pat, base.div(width).to_f64())
+            }
+        })
+    }
+    if split == '|' { s.choose(pats) } else { s.stack(pats) }
+}
+
+priv fn row_width(row: Row) -> Time {
+    let sum = Time {}
+    for w in row.weights { sum = sum.add(w) }
+    sum
+}
+
+priv fn parse_row(mut m: Mini, mut s: Song) -> Row fails { Problem } {
+    let row = Row { pats: [], weights: [], copies: [] }
+    // `a b . c d` is `[a b] [c d]`.
+    let groups: Vec<Pat> = []
+    loop {
+        m.skip_space()
+        let c = m.peek()
+        if c == 0 || c == ',' || c == '|' || c == ']' || c == '>' || c == '}' { break }
+        let start = m.at
+        if c == '_' && !is_word_byte(m.byte_after(1)) {
+            m.at += 1
+            if row.weights.len() == 0 { fail Problem { at: start, what: "`_` needs a step before it" } }
+            let last = row.weights.len() - 1
+            row.weights[last] = row.weights[last].add(Time.int(1))
+            continue
+        }
+        if c == '.' && (is_space(m.byte_after(1)) || m.byte_after(1) == 0) {
+            m.at += 1
+            row.settle(mut s)
+            groups.push(s.weighted(row.pats, row.weights))
+            row = Row { pats: [], weights: [], copies: [] }
+            continue
+        }
+        if c == '!' {
+            m.at += 1
+            if row.pats.len() == 0 { fail Problem { at: start, what: "`!` needs a step before it" } }
+            let last = row.pats.len() - 1
+            if row.copies[last] >= MAX_REPEAT { fail Problem { at: start, what: "this repeats too many times" } }
+            row.repeat(last, 1)
+            continue
+        }
+        parse_step(mut m, mut s, mut row)?
+    }
+    row.settle(mut s)
+    if groups.len() == 0 { return row }
+    groups.push(s.weighted(row.pats, row.weights))
+    let count = groups.len()
+    Row { pats: move groups, weights: Vec.filled(count, Time.int(1)), copies: Vec.filled(count, 1) }
+}
+
+priv fn Mini.byte_after(m: Mini, n: u64) -> u8 {
+    if m.at + n < m.end { m.src.byte(m.at + n) } else { 0 }
+}
+
+/// `0 .. 7` is one step that counts through the numbers. Returns `first` when no `..` follows it.
+priv fn parse_range(mut m: Mini, mut s: Song, first: Pat, from: u64) -> Pat fails { Problem } {
+    let back = m.at
+    m.skip_space()
+    let at = m.at
+    if m.peek() != '.' || m.byte_after(1) != '.' {
+        m.at = back
+        return first
+    }
+    m.at += 2
+    let last = parse_atom(mut m, mut s)?
+    if s.constant(first) is .Some(a) {
+        if s.constant(last) is .Some(b) {
+            let count = (b - a).abs().to_u64()
+            if count > MAX_REPEAT { fail Problem { at, what: "this range has too many steps" } }
+            let dir: f64 = if b < a { -1.0 } else { 1.0 }
+            let pats: Vec<Pat> = []
+            for i in 0..=count { pats.push(s.atom(.Num(a + dir * i.to_f64()), from, m.at)) }
+            return s.seq(pats)
+        }
+    }
+    fail Problem { at, what: "`..` needs a number on each side" }
+}
+
+/// The number a pattern always holds, if it is a plain number.
+pub fn Song.constant(s: Song, pat: Pat) -> Option<f64> {
+    match s.nodes[pat.id.to_u64()] {
+        .Atom { value: .Num(x), .. } => .Some(x)
+        _ => .None
+    }
+}
+
+/// The word a pattern always holds, if it is a plain word.
+pub fn Song.constant_word(s: Song, pat: Pat) -> Option<str> {
+    match s.nodes[pat.id.to_u64()] {
+        .Atom { value: .Word(id), .. } => .Some(s.word(id))
+        _ => .None
+    }
+}
+
+/// An atom and everything attached to it: `bd(3,8)*2!2@1.5?`.
+priv fn parse_step(mut m: Mini, mut s: Song, mut row: Row) fails { Problem } {
+    m.skip_space()
+    let from = m.at
+    let first = parse_atom(mut m, mut s)?
+    let pat = parse_range(mut m, mut s, first, from)?
+    let mine = row.pats.len()
+    row.pats.push(pat)
+    row.weights.push(Time.int(1))
+    row.copies.push(1)
+    loop {
+        let at = m.at
+        match m.peek() {
+            '*' => {
+                m.at += 1
+                let by = parse_factor(mut m, mut s)?
+                pat = s.warp(.Fast, pat, by)
+            }
+            '/' => {
+                m.at += 1
+                let by = parse_factor(mut m, mut s)?
+                pat = s.warp(.Slow, pat, by)
+            }
+            '(' => {
+                m.at += 1
+                let pulses = parse_argument(mut m, mut s)?
+                m.expect(',', at, "a rhythm needs pulses and steps, like `(3,8)`")?
+                let steps = parse_argument(mut m, mut s)?
+                m.skip_space()
+                let turn = if m.take(',') { parse_argument(mut m, mut s)? } else { s.num(0.0) }
+                m.expect(')', at, "this `(` has no matching `)`")?
+                pat = s.euclid(pat, pulses, steps, turn)
+            }
+            '!' => {
+                // `a!3` repeats; a bare `a!` leaves the `!` for the row to repeat once.
+                if !is_digit(m.byte_after(1)) { break }
+                m.at += 1
+                let copies = parse_number(mut m)?.to_u64()
+                if copies < 1 || copies > MAX_REPEAT || row.copies[mine] + copies > MAX_REPEAT {
+                    fail Problem { at, what: "a step can repeat 1 to $MAX_REPEAT times" }
+                }
+                row.repeat(mine, copies - 1)
+            }
+            '@' => {
+                m.at += 1
+                let width = Time.from_f64(parse_number(mut m)?)
+                if width.num <= 0 { fail Problem { at, what: "a step's width must be above zero" } }
+                row.weights[mine] = row.weights[mine].add(width).sub(Time.int(1))
+            }
+            '?' => {
+                m.at += 1
+                let chance = if is_digit(m.peek()) || m.peek() == '.' { parse_number(mut m)? } else { 0.5 }
+                let amount = s.num(chance)
+                pat = s.split_at_random(pat, amount).0
+            }
+            _ => break
+        }
+    }
+    let c = m.peek()
+    if c != 0 && !is_space(c) && !(c is ',' | '|' | ']' | '>' | '}' | '!' | '.' | '[' | '<' | '{') {
+        fail Problem { at: m.at, what: "unexpected `${m.src[m.at..m.char_end()]}`" }
+    }
+    row.pats[mine] = pat
+}
+
+/// The amount after `*`, `/` or `%`: a number, or a bracketed pattern of numbers.
+priv fn parse_factor(mut m: Mini, mut s: Song) -> Pat fails { Problem } {
+    let c = m.peek()
+    if c == '[' || c == '<' || c == '{' { return parse_atom(mut m, mut s)? }
+    let from = m.at
+    let x = parse_number(mut m)?
+    s.atom(.Num(x), from, m.at)
+}
+
+/// One argument of `(3,8)`: a sequence without commas.
+priv fn parse_argument(mut m: Mini, mut s: Song) -> Pat fails { Problem } {
+    m.skip_space()
+    if m.peek() == ',' || m.peek() == ')' || m.peek() == 0 {
+        fail Problem { at: m.at, what: "a number is missing here" }
+    }
+    let c = m.peek()
+    if c == '[' || c == '<' || c == '{' { parse_atom(mut m, mut s)? } else { parse_factor(mut m, mut s)? }
+}
+
+priv fn parse_number(mut m: Mini) -> f64 fails { Problem } {
+    let from = m.at
+    if m.peek() == '-' { m.at += 1 }
+    while is_digit(m.peek()) || (m.peek() == '.' && m.byte_after(1) != '.') { m.at += 1 }
+    read_number(m.src[from..m.at]) ?? fail Problem { at: from, what: "a number is missing here" }
+}
+
+/// Reads `3`, `-3`, `.5` and `0.5`.
+pub fn read_number(text: str) -> f64 fails { std.Malformed } {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..] } else { text[..] }
+    if digits.len() == 0 { fail std.Malformed { at: 0 } }
+    for i in 0..digits.len() {
+        if !is_digit(digits.byte(i)) && digits.byte(i) != '.' { fail std.Malformed { at: i } }
+    }
+    let x = std.num.parse_f64("0${digits}0")?
+    // The added zero is harmless after a point and wrong without one.
+    let value = if digits.contains(".") { x } else { std.num.parse_f64(digits)? }
+    if negative { 0.0 - value } else { value }
+}
+
+priv fn parse_atom(mut m: Mini, mut s: Song) -> Pat fails { Problem } {
+    m.skip_space()
+    let from = m.at
+    let c = m.peek()
+    match c {
+        '[' => {
+            m.at += 1
+            return parse_stack(mut m, mut s, ']', .Cycle)?
+        }
+        '<' => {
+            m.at += 1
+            return parse_stack(mut m, mut s, '>', .Turns)?
+        }
+        '{' => {
+            m.at += 1
+            return parse_stack(mut m, mut s, '}', .Steps)?
+        }
+        '~' => {
+            m.at += 1
+            return s.silence()
+        }
+        _ => ()
+    }
+    while is_word_byte(m.peek()) {
+        // `0..3` is a range, not the word `0..3`.
+        if m.peek() == '.' && m.byte_after(1) == '.' { break }
+        m.at += 1
+    }
+    if m.at == from {
+        let what = if m.at < m.end {
+            "unexpected `${m.src[m.at..m.char_end()]}`"
+        } else {
+            "something is missing at the end"
+        }
+        fail Problem { at: from, what }
+    }
+    let text = m.src[from..m.at].clone()
+    if text == "-" { return s.silence() }
+    let value: Value = match try read_number(text) {
+        .Ok(x) => .Num(x)
+        .Err(_) => {
+            // Also store the word before `:`, so `bd:3` can find `bd` without changing the song.
+            let colon = text.find(":") ?? 0
+            if colon > 0 { let _ = s.word_id(text[..colon].clone()) }
+            .Word(s.word_id(text))
+        }
+    }
+    s.atom(value, from, m.at)
+}

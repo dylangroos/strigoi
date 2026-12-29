@@ -1,0 +1,695 @@
+/// Patterns as plain data, and the query that turns a stretch of time into events.
+///
+/// A pattern is a node in its song's arena. Nothing is scheduled ahead: the engine asks what
+/// happens between two points in time, and each node answers by asking its children.
+namespace strigoi
+
+/// A handle to a pattern inside one `Song`.
+@derive(Copy, Eq)
+pub struct Pat {
+    priv id: u32
+}
+
+/// One event. `whole` is its full extent and `part` the piece inside the query; a continuous
+/// signal has no `whole`.
+@derive(Copy)
+pub struct Hap {
+    pub whole: Option<Span>
+    pub part: Span
+    pub value: Value
+    /// Byte range in the song text of the step that made this event.
+    pub from: u32 = 0
+    pub to: u32 = 0
+}
+
+/// True when the event starts inside its query, and is not the tail of an earlier one.
+pub fn Hap.starts(h: Hap) -> bool {
+    match h.whole {
+        .Some(w) => w.begin == h.part.begin
+        .None => false
+    }
+}
+
+/// The full extent, or the queried piece of a continuous signal.
+pub fn Hap.extent(h: Hap) -> Span { h.whole ?? h.part }
+
+@derive(Copy, Eq)
+pub enum Wave { Sine, Cosine, Saw, ISaw, Tri, Square, Rand, Perlin }
+
+@derive(Copy, Eq)
+pub enum Join {
+    Set
+    /// Sets only the controls that are missing.
+    Fill
+    Add
+    Sub
+    Mul
+    Div
+}
+
+/// Operations whose amount can itself be a pattern.
+@derive(Copy, Eq)
+pub enum Warp { Fast, Slow, Late, Early, Ply, Iter, Segment, RepeatCycles, Degrade, KeepDegraded }
+
+@derive(Copy)
+priv struct Step { pat: Pat, begin: Time, end: Time }
+
+@derive(Copy)
+priv enum Node {
+    Silence
+    Atom { value: Value, from: u32, to: u32 }
+    Signal(Wave)
+    Seq { first: u64, count: u64, total: Time }
+    Stack { first: u64, count: u64 }
+    Choose { first: u64, count: u64, seed: u64 }
+    Warped { op: Warp, pat: Pat, amount: Pat, seed: u64 }
+    Joined { op: Join, left: Pat, right: Pat }
+    Struct { pat: Pat, gate: Pat }
+    Mask { pat: Pat, gate: Pat }
+    Euclid { pat: Pat, pulses: Pat, steps: Pat, turn: Pat }
+    /// `hit` on cycles where `cycle % every == at`, and `miss` on the others.
+    Switch { every: i64, at: i64, hit: Pat, miss: Pat }
+    Rev(Pat)
+    Floor(Pat)
+    Control { pat: Pat, slot: u64 }
+    Scale { pat: Pat, name: Pat }
+}
+
+/// Most nodes a song may hold.
+priv const MAX_NODES: u64 = 200_000
+/// Most work one query may do, so a typo such as `bd*999999` is reported and does not run forever.
+pub const QUERY_BUDGET: u64 = 200_000
+priv const MAX_DEPTH: u64 = 400
+
+/// A song: its patterns, its words and its tempo.
+pub struct Song {
+    priv nodes: Vec<Node>
+    priv steps: Vec<Step>
+    priv words: Vec<str>
+    priv seeds: u64 = 0
+    /// What plays.
+    pub root: Pat
+    /// Cycles per second.
+    pub cps: f64 = 0.5
+}
+
+pub fn Song.new() -> Song {
+    Song { nodes: [Node.Silence], steps: [], words: [], root: Pat { id: 0 } }
+}
+
+priv fn Song.push(mut s: Song, node: Node) -> Pat {
+    if s.nodes.len() >= MAX_NODES { return Pat { id: 0 } }
+    s.nodes.push(node)
+    Pat { id: (s.nodes.len() - 1).to_u32() }
+}
+
+/// True when the song grew past its limit and later patterns were dropped.
+pub fn Song.is_full(s: Song) -> bool { s.nodes.len() >= MAX_NODES }
+
+pub fn Song.silence(s: Song) -> Pat { Pat { id: 0 } }
+
+pub fn Song.word_id(mut s: Song, text: str) -> u32 {
+    for i in 0..s.words.len() {
+        if s.words[i] == text { return i.to_u32() }
+    }
+    s.words.push(text.clone())
+    (s.words.len() - 1).to_u32()
+}
+
+/// The text of a word id, or an empty string.
+pub fn Song.word(s: Song, id: u32) -> str {
+    if s.words.get_view(id.to_u64()) is .Some(w) { w.to_owned() } else { "" }
+}
+
+/// One event per cycle.
+pub fn Song.num(mut s: Song, x: f64) -> Pat { s.atom(.Num(x), 0, 0) }
+
+pub fn Song.text(mut s: Song, word: str) -> Pat {
+    let id = s.word_id(word)
+    s.atom(.Word(id), 0, 0)
+}
+
+/// Like `num` and `text`, and remembers which bytes of the song text it came from.
+pub fn Song.atom(mut s: Song, value: Value, from: u64, to: u64) -> Pat {
+    s.push(.Atom { value, from: from.to_u32(), to: to.to_u32() })
+}
+
+pub fn Song.signal(mut s: Song, wave: Wave) -> Pat { s.push(.Signal(wave)) }
+
+/// Steps in order across one cycle, each as wide as its weight.
+pub fn Song.weighted(mut s: Song, pats: [Pat], weights: [Time]) -> Pat {
+    if pats.len() == 0 { return s.silence() }
+    if pats.len() == 1 { return pats[0] }
+    let first = s.steps.len()
+    let at = Time {}
+    for i in 0..pats.len() {
+        let end = at.add(weights[i])
+        s.steps.push(Step { pat: pats[i], begin: at, end })
+        at = end
+    }
+    s.push(.Seq { first, count: pats.len(), total: at })
+}
+
+/// Equal steps across one cycle.
+pub fn Song.seq(mut s: Song, pats: [Pat]) -> Pat {
+    let weights = Vec.filled(pats.len(), Time.int(1))
+    s.weighted(pats, weights)
+}
+
+/// One pattern per cycle, in turn.
+pub fn Song.cat(mut s: Song, pats: [Pat]) -> Pat {
+    let all = s.seq(pats)
+    s.slow(all, pats.len().to_f64())
+}
+
+priv fn Song.push_steps(mut s: Song, pats: [Pat]) -> u64 {
+    let first = s.steps.len()
+    for p in pats { s.steps.push(Step { pat: p, begin: Time {}, end: Time {} }) }
+    first
+}
+
+/// Everything at once.
+pub fn Song.stack(mut s: Song, pats: [Pat]) -> Pat {
+    if pats.len() == 1 { return pats[0] }
+    let first = s.push_steps(pats)
+    s.push(.Stack { first, count: pats.len() })
+}
+
+/// A random choice each cycle; the same cycle always makes the same choice.
+pub fn Song.choose(mut s: Song, pats: [Pat]) -> Pat {
+    if pats.len() == 0 { return s.silence() }
+    let first = s.push_steps(pats)
+    let seed = s.next_seed()
+    s.push(.Choose { first, count: pats.len(), seed })
+}
+
+priv fn Song.next_seed(mut s: Song) -> u64 {
+    s.seeds += 1
+    s.seeds
+}
+
+pub fn Song.warp(mut s: Song, op: Warp, pat: Pat, amount: Pat) -> Pat {
+    s.push(.Warped { op, pat, amount, seed: 0 })
+}
+
+/// Drops events at random with probability `amount`, and returns the kept and the dropped halves.
+pub fn Song.split_at_random(mut s: Song, pat: Pat, amount: Pat) -> (Pat, Pat) {
+    let seed = s.next_seed()
+    let kept = s.push(.Warped { op: .Degrade, pat, amount, seed })
+    let dropped = s.push(.Warped { op: .KeepDegraded, pat, amount, seed })
+    (kept, dropped)
+}
+
+pub fn Song.fast(mut s: Song, pat: Pat, by: f64) -> Pat {
+    if by == 1.0 { return pat }
+    let amount = s.num(by)
+    s.warp(.Fast, pat, amount)
+}
+
+pub fn Song.slow(mut s: Song, pat: Pat, by: f64) -> Pat {
+    if by == 1.0 { return pat }
+    let amount = s.num(by)
+    s.warp(.Slow, pat, amount)
+}
+
+/// Combines two patterns, keeping the rhythm of `left`.
+pub fn Song.join(mut s: Song, op: Join, left: Pat, right: Pat) -> Pat {
+    s.push(.Joined { op, left, right })
+}
+
+/// Takes the rhythm from `gate` and the values from `pat`.
+pub fn Song.gated(mut s: Song, pat: Pat, gate: Pat) -> Pat { s.push(.Struct { pat, gate }) }
+
+/// Silences `pat` while `gate` is false.
+pub fn Song.mask(mut s: Song, pat: Pat, gate: Pat) -> Pat { s.push(.Mask { pat, gate }) }
+
+/// Spreads `pulses` as evenly as possible over `steps`, starting `turn` steps late.
+pub fn Song.euclid(mut s: Song, pat: Pat, pulses: Pat, steps: Pat, turn: Pat) -> Pat {
+    s.push(.Euclid { pat, pulses, steps, turn })
+}
+
+pub fn Song.switch_every(mut s: Song, every: i64, at: i64, hit: Pat, miss: Pat) -> Pat {
+    s.push(.Switch { every: if every < 1 { 1 } else { every }, at, hit, miss })
+}
+
+pub fn Song.rev(mut s: Song, pat: Pat) -> Pat { s.push(.Rev(pat)) }
+
+/// Rounds plain numbers down.
+pub fn Song.floor(mut s: Song, pat: Pat) -> Pat { s.push(.Floor(pat)) }
+
+/// Turns plain values into the sound control at `slot`.
+pub fn Song.control(mut s: Song, slot: u64, pat: Pat) -> Pat { s.push(.Control { pat, slot }) }
+
+/// Turns scale degrees into notes.
+pub fn Song.scale(mut s: Song, pat: Pat, name: Pat) -> Pat { s.push(.Scale { pat, name }) }
+
+/// A query in progress.
+struct Run {
+    out: Vec<Hap>
+    left: u64
+    depth: u64 = 0
+    bad_note: Option<u32> = .None
+    bad_scale: Option<u32> = .None
+}
+
+/// What a query found.
+pub struct Found {
+    pub haps: Vec<Hap>
+    /// The query was cut short because the pattern holds too many events.
+    pub too_dense: bool
+    /// A word that was used as a note or scale and is not one.
+    pub bad_note: Option<u32>
+    pub bad_scale: Option<u32>
+}
+
+/// Every event of the playing pattern that touches `span`.
+pub fn Song.query(s: Song, span: Span) -> Found { s.query_within(span, QUERY_BUDGET) }
+
+/// Like `query`, and gives up as `too_dense` after `budget` steps of work.
+pub fn Song.query_within(s: Song, span: Span, budget: u64) -> Found {
+    let run = Run { out: [], left: budget }
+    query(s, s.root, span, mut run)
+    let too_dense = run.left == 0
+    Found { haps: move run.out, too_dense, bad_note: run.bad_note, bad_scale: run.bad_scale }
+}
+
+priv fn spend(mut run: Run) -> bool {
+    if run.left == 0 { return false }
+    run.left -= 1
+    true
+}
+
+priv fn emit(mut run: Run, hap: Hap) { if spend(mut run) { run.out.push(hap) } }
+
+/// Runs `pat` over `span` and returns its events apart from the ones already collected.
+priv fn collect(s: Song, pat: Pat, span: Span, mut run: Run) -> Vec<Hap> {
+    let outer: Vec<Hap> = std.mem.take(mut run.out)
+    query(s, pat, span, mut run)
+    std.mem.replace(mut run.out, move outer)
+}
+
+/// Calls `f` with each cycle number and the part of `span` inside that cycle.
+priv fn each_cycle(span: Span, mut run: Run, f: (i64, Span, mut Run) -> ()) {
+    let at = span.begin
+    while at.lt(span.end) && spend(mut run) {
+        let cycle = at.floor()
+        let end = Time.int(cycle + 1).min(span.end)
+        f(cycle, Span { begin: at, end }, mut run)
+        at = end
+    }
+}
+
+priv fn cycle_span(cycle: i64) -> Span {
+    Span { begin: Time.int(cycle), end: Time.int(cycle + 1) }
+}
+
+priv fn wrap(a: i64, n: i64) -> i64 {
+    let r = a % n
+    if r < 0 { r + n } else { r }
+}
+
+/// A repeatable pseudo-random number in `0..1`.
+@overflow(wrap)
+priv fn noise(a: i64, b: i64, seed: u64) -> f64 {
+    let x: u64 = a.to_u64() * 0x9E37_79B9_7F4A_7C15 ^ (b.to_u64() * 0xC2B2_AE3D_27D4_EB4F) ^ (seed * 0x1656_67B1_9E37_79F9)
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x = x ^ (x >> 31)
+    (x >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn signal_at(wave: Wave, at: Time) -> f64 {
+    let cycle = at.floor()
+    let t = at.sub(Time.int(cycle)).to_f64()
+    match wave {
+        .Sine => 0.5 + 0.5 * std.f64.sin(std.f64.TAU * t)
+        .Cosine => 0.5 + 0.5 * std.f64.cos(std.f64.TAU * t)
+        .Saw => t
+        .ISaw => 1.0 - t
+        .Tri => if t < 0.5 { 2.0 * t } else { 2.0 - 2.0 * t }
+        .Square => if t < 0.5 { 0.0 } else { 1.0 }
+        .Rand => noise(at.num, at.den, 0)
+        .Perlin => {
+            let ease = t * t * (3.0 - 2.0 * t)
+            std.f64.lerp(noise(cycle, 1, 7), noise(cycle + 1, 1, 7), ease)
+        }
+    }
+}
+
+priv fn query(s: Song, pat: Pat, span: Span, mut run: Run) {
+    if !span.begin.lt(span.end) || !spend(mut run) { return }
+    if run.depth >= MAX_DEPTH {
+        run.left = 0
+        return
+    }
+    run.depth += 1
+    query_node(s, s.nodes[pat.id.to_u64()], span, mut run)
+    run.depth -= 1
+}
+
+priv fn query_node(s: Song, node: Node, span: Span, mut run: Run) {
+    match node {
+        .Silence => ()
+        .Atom { value, from, to } => each_cycle(span, mut run) { cycle, part, run =>
+            emit(mut run, Hap { whole: .Some(cycle_span(cycle)), part, value, from, to })
+        }
+        .Signal(wave) => emit(mut run, Hap {
+            whole: .None
+            part: span
+            value: .Num(signal_at(wave, span.begin))
+        })
+        .Seq { first, count, total } => each_cycle(span, mut run) { cycle, part, run =>
+            query_seq(s, first, count, total, cycle, part, mut run)
+        }
+        .Stack { first, count } => {
+            for i in first..first + count { query(s, s.steps[i].pat, span, mut run) }
+        }
+        .Choose { first, count, seed } => each_cycle(span, mut run) { cycle, part, run =>
+            let pick = (noise(cycle, 1, seed) * count.to_f64()).to_u64()
+            query(s, s.steps[first + pick].pat, part, mut run)
+        }
+        .Warped { op, pat, amount, seed } => {
+            // A plain number applies to the whole span, so long events are not cut at cycle ends.
+            if s.constant(amount) is .Some(x) {
+                query_warp(s, op, pat, x, seed, span, mut run)
+                return
+            }
+            for a in collect(s, amount, span, mut run) {
+                if a.value is .Num(x) { query_warp(s, op, pat, x, seed, a.part, mut run) }
+            }
+        }
+        .Joined { op, left, right } => {
+            for l in collect(s, left, span, mut run) {
+                for r in collect(s, right, l.extent(), mut run) {
+                    if l.part.overlap(r.part) is .Some(part) {
+                        if join_values(op, l.value, r.value) is .Some(value) {
+                            emit(mut run, Hap { part, value, ..l })
+                        }
+                    }
+                }
+            }
+        }
+        .Struct { pat, gate } => {
+            for g in collect(s, gate, span, mut run) {
+                if is_true(s, g.value) { sample_into(s, pat, g.extent(), g.part, mut run) }
+            }
+        }
+        .Mask { pat, gate } => {
+            for h in collect(s, pat, span, mut run) {
+                for g in collect(s, gate, h.extent(), mut run) {
+                    if is_true(s, g.value) && h.part.overlap(g.part) is .Some(part) {
+                        emit(mut run, Hap { part, ..h })
+                    }
+                }
+            }
+        }
+        .Euclid { pat, pulses, steps, turn } => {
+            for k in collect(s, pulses, span, mut run) {
+                for n in collect(s, steps, k.part, mut run) {
+                    for r in collect(s, turn, n.part, mut run) {
+                        if k.value is .Num(kx) && n.value is .Num(nx) && r.value is .Num(rx) {
+                            query_euclid(s, pat, kx.to_i64(), nx.to_i64(), rx.to_i64(), r.part, mut run)
+                        }
+                    }
+                }
+            }
+        }
+        .Switch { every, at, hit, miss } => each_cycle(span, mut run) { cycle, part, run =>
+            query(s, if wrap(cycle, every) == at { hit } else { miss }, part, mut run)
+        }
+        .Rev(pat) => each_cycle(span, mut run) { cycle, part, run =>
+            // Mirror the part inside its cycle, ask, and mirror the answers back.
+            let sum = Time.int(2 * cycle + 1)
+            for h in collect(s, pat, mirror(part, sum), mut run) {
+                let whole: Option<Span> = match h.whole {
+                    .Some(w) => .Some(mirror(w, sum))
+                    .None => .None
+                }
+                emit(mut run, Hap { whole, part: mirror(h.part, sum), ..h })
+            }
+        }
+        .Floor(pat) => {
+            for h in collect(s, pat, span, mut run) {
+                let value: Value = if h.value is .Num(x) { .Num(std.f64.floor(x)) } else { h.value }
+                emit(mut run, Hap { value, ..h })
+            }
+        }
+        .Control { pat, slot } => {
+            for h in collect(s, pat, span, mut run) {
+                if to_control(s, slot, h.value, mut run) is .Some(value) {
+                    emit(mut run, Hap { value, ..h })
+                }
+            }
+        }
+        .Scale { pat, name } => {
+            for n in collect(s, name, span, mut run) {
+                if n.value is .Word(id) {
+                    for h in collect(s, pat, n.part, mut run) {
+                        match on_scale(s, id, h.value) {
+                            .Some(value) => emit(mut run, Hap { value, ..h })
+                            .None => run.bad_scale = .Some(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mirror(x: Span, sum: Time) -> Span { Span { begin: sum.sub(x.end), end: sum.sub(x.begin) } }
+
+/// Maps query time through `t * rate + offset`, and maps the answers back.
+priv fn query_scaled(s: Song, pat: Pat, rate: Time, offset: Time, span: Span, mut run: Run) {
+    let inner = Span { begin: span.begin.mul(rate).add(offset), end: span.end.mul(rate).add(offset) }
+    for h in collect(s, pat, inner, mut run) {
+        let whole: Option<Span> = match h.whole {
+            .Some(w) => .Some(unscale(w, rate, offset))
+            .None => .None
+        }
+        emit(mut run, Hap { whole, part: unscale(h.part, rate, offset), ..h })
+    }
+}
+
+priv fn unscale(x: Span, rate: Time, offset: Time) -> Span {
+    Span { begin: x.begin.sub(offset).div(rate), end: x.end.sub(offset).div(rate) }
+}
+
+priv fn query_seq(s: Song, first: u64, count: u64, total: Time, cycle: i64, part: Span, mut run: Run) {
+    let base = Time.int(cycle)
+    for i in first..first + count {
+        let step = s.steps[i]
+        let slot = Span { begin: base.add(step.begin.div(total)), end: base.add(step.end.div(total)) }
+        if part.end.le(slot.begin) { break }
+        if slot.overlap(part) is .Some(piece) {
+            // The step's own cycle `cycle` is squeezed into its slot.
+            let rate = Time.int(1).div(slot.length())
+            query_scaled(s, step.pat, rate, base.sub(slot.begin.mul(rate)), piece, mut run)
+        }
+    }
+}
+
+/// Answers with what `pat` does during `whole`, reshaped into that one event.
+priv fn sample_into(s: Song, pat: Pat, whole: Span, part: Span, mut run: Run) {
+    for h in collect(s, pat, whole, mut run) {
+        if part.overlap(h.part) is .Some(piece) {
+            emit(mut run, Hap { whole: .Some(whole), part: piece, ..h })
+        }
+    }
+}
+
+/// Calls `f` with each of `n` equal steps per cycle that touches `span`.
+priv fn each_step(n: i64, span: Span, mut run: Run, f: (i64, Span, Span, mut Run) -> ()) {
+    let k = span.begin.mul(Time.int(n)).floor()
+    while spend(mut run) {
+        let whole = Span { begin: Time.new(k, n), end: Time.new(k + 1, n) }
+        if span.end.le(whole.begin) { break }
+        if whole.overlap(span) is .Some(part) { f(k, whole, part, mut run) }
+        k += 1
+    }
+}
+
+priv fn query_warp(s: Song, op: Warp, pat: Pat, x: f64, seed: u64, span: Span, mut run: Run) {
+    let zero = Time {}
+    match op {
+        .Fast | .Slow => {
+            let t = Time.from_f64(x)
+            let rate = if op == .Fast { t } else { Time.int(1).div(t) }
+            if rate.num > 0 { query_scaled(s, pat, rate, zero, span, mut run) }
+        }
+        .Late => query_scaled(s, pat, Time.int(1), Time.from_f64(x).neg(), span, mut run)
+        .Early => query_scaled(s, pat, Time.int(1), Time.from_f64(x), span, mut run)
+        .Ply => {
+            let n = x.to_i64()
+            if n < 1 || n > 1024 { return }
+            for h in collect(s, pat, span, mut run) {
+                let whole = h.extent()
+                let width = whole.length().div(Time.int(n))
+                for i in 0..n {
+                    let begin = whole.begin.add(width.mul(Time.int(i)))
+                    let slice = Span { begin, end: begin.add(width) }
+                    if slice.overlap(h.part) is .Some(part) {
+                        emit(mut run, Hap { whole: .Some(slice), part, ..h })
+                    }
+                }
+            }
+        }
+        .Iter => {
+            let n = x.to_i64()
+            if n < 1 { return }
+            each_cycle(span, mut run) { cycle, part, run =>
+                // Each turn of `n` cycles plays one cycle of `pat`, starting a step later every time.
+                let turn = wrap(cycle, n)
+                let offset = Time.new(turn, n).add(Time.int((cycle - turn) / n - cycle))
+                query_scaled(s, pat, Time.int(1), offset, part, mut run)
+            }
+        }
+        .RepeatCycles => {
+            let n = x.to_i64()
+            if n < 1 { return }
+            each_cycle(span, mut run) { cycle, part, run =>
+                let offset = Time.int((cycle - wrap(cycle, n)) / n - cycle)
+                query_scaled(s, pat, Time.int(1), offset, part, mut run)
+            }
+        }
+        .Segment => {
+            let n = x.to_i64()
+            if n < 1 || n > 4096 { return }
+            each_step(n, span, mut run) { _, whole, part, run =>
+                sample_into(s, pat, whole, part, mut run)
+            }
+        }
+        .Degrade | .KeepDegraded => {
+            for h in collect(s, pat, span, mut run) {
+                let at = h.extent().begin
+                let dropped = noise(at.num, at.den, seed) < x
+                if dropped == (op == .KeepDegraded) { emit(mut run, h) }
+            }
+        }
+    }
+}
+
+/// Bjorklund's algorithm: `pulses` onsets spread over `steps` as evenly as possible.
+pub fn euclid_steps(pulses: u64, steps: u64) -> Vec<bool> {
+    if pulses == 0 || steps == 0 { return Vec.filled(steps, false) }
+    if pulses >= steps { return Vec.filled(steps, true) }
+    // `heads` groups of one shape and `tails` of another; pair them until one kind is nearly gone.
+    let head: Vec<bool> = [true]
+    let tail: Vec<bool> = [false]
+    let heads = pulses
+    let tails = steps - pulses
+    while tails > 1 {
+        let pairs = std.num.min(heads, tails)
+        let joined = head.clone()
+        for b in tail { joined.push(b) }
+        if heads > tails {
+            tail = head.clone()
+            tails = heads - pairs
+        } else {
+            tails = tails - pairs
+        }
+        head = joined
+        heads = pairs
+    }
+    let out: Vec<bool> = []
+    for _ in 0..heads { for b in head { out.push(b) } }
+    for _ in 0..tails { for b in tail { out.push(b) } }
+    out
+}
+
+priv fn query_euclid(s: Song, pat: Pat, pulses: i64, steps: i64, turn: i64, span: Span, mut run: Run) {
+    if steps < 1 || steps > 1024 { return }
+    // Negative pulses play the gaps.
+    let invert = pulses < 0
+    let count = if invert { 0 - std.num.max(pulses, 0 - steps) } else { std.num.min(pulses, steps) }
+    let on = euclid_steps(count.to_u64(), steps.to_u64())
+    each_step(steps, span, mut run) { k, whole, part, run =>
+        if on[wrap(k - wrap(turn, steps), steps).to_u64()] != invert {
+            sample_into(s, pat, whole, part, mut run)
+        }
+    }
+}
+
+priv fn is_true(s: Song, v: Value) -> bool {
+    match v {
+        .Num(x) => x != 0.0
+        .Word(id) => !(s.words[id.to_u64()] is "false" | "f")
+        .Sound(_) => true
+    }
+}
+
+priv fn join_nums(op: Join, a: f64, b: f64) -> f64 {
+    match op {
+        .Set => b
+        .Fill => a
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => if b == 0.0 { 0.0 } else { a / b }
+    }
+}
+
+/// Sounds merge control by control. A plain number moves a sound's note, or its `n` without one.
+priv fn join_values(op: Join, a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => .Some(.Num(join_nums(op, x, y)))
+        (.Sound(x), .Sound(y)) => {
+            let out = x
+            for slot in 0..CONTROL_NAMES.len() {
+                if y.lookup(slot) is .Some(v) {
+                    let whole_value = (slot == S && op != .Fill) || !x.has(slot)
+                    out.put(slot, if whole_value { v } else { join_nums(op, x.value_or(slot, 0.0), v) })
+                }
+            }
+            .Some(.Sound(out))
+        }
+        (.Sound(x), .Num(y)) => {
+            let slot = if x.has(NOTE) { NOTE } else { N }
+            let out = x
+            out.put(slot, join_nums(op, x.value_or(slot, 0.0), y))
+            .Some(.Sound(out))
+        }
+        (_, .Sound(_)) if op != .Set => .Some(a)
+        (_, _) => if op == .Set { .Some(b) } else { .None }
+    }
+}
+
+priv fn to_control(s: Song, slot: u64, v: Value, mut run: Run) -> Option<Value> {
+    let c = Controls {}
+    match v {
+        .Sound(_) => return .Some(v)
+        .Num(x) => c.put(slot, x)
+        .Word(id) => {
+            let text = s.words[id.to_u64()]
+            if slot == S {
+                // `bd:3` is sound `bd`, variation 3. The base word was added when it was parsed.
+                let colon = text.find(":") ?? text.len()
+                for i in 0..s.words.len() {
+                    if s.words[i] == text[..colon] { c.put(S, i.to_f64()) }
+                }
+                if colon < text.len() { c.put(N, std.num.parse_f64(text[colon + 1..]) ?? 0.0) }
+            } else if slot == NOTE && parse_note(text) is .Some(midi) {
+                c.put(NOTE, midi)
+            } else {
+                run.bad_note = .Some(id)
+                return .None
+            }
+        }
+    }
+    .Some(.Sound(c))
+}
+
+priv fn on_scale(s: Song, name: u32, v: Value) -> Option<Value> {
+    let scale = s.words[name.to_u64()]
+    match v {
+        .Num(x) => .Some(.Num(scale_note(scale, x)?))
+        .Sound(c) => {
+            let out = c
+            if c.lookup(N) is .Some(x) {
+                out.unset(N)
+                out.put(NOTE, scale_note(scale, x)?)
+            }
+            .Some(.Sound(out))
+        }
+        .Word(_) => .Some(v)
+    }
+}
