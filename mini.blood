@@ -293,7 +293,13 @@ priv fn parse_step(mut m: Mini, mut s: Song, mut row: Row) fails { Problem } {
             }
             '@' => {
                 m.at += 1
-                let width = Time.from_f64(parse_number(mut m)?)
+                // `a@@` is as wide as `a@3`.
+                let bare: f64 = 2.0
+                while m.peek() == '@' {
+                    m.at += 1
+                    bare += 1.0
+                }
+                let width = Time.from_f64(if is_digit(m.peek()) || m.peek() == '.' { parse_number(mut m)? } else { bare })
                 if width.num <= 0 { fail Problem { at, what: "a step's width must be above zero" } }
                 row.weights[mine] = row.weights[mine].add(width).sub(Time.int(1))
             }

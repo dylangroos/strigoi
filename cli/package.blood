@@ -1,7 +1,7 @@
 /// The `strigoi` command: play a song file live, or render it to WAV.
 Package {
     name: "strigoi_cli"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "strigoi_cli.main"
     caps: [.Fs, .Env, .Stdio, .Process, .Clock]
     deps: [Dep { name: "strigoi", caps: [] }]

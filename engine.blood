@@ -5,6 +5,7 @@ namespace strigoi
 pub const RATE: u64 = 48_000
 
 priv const RATE_F: f32 = 48_000.0
+priv const TAU: f32 = 6.283_185_3
 priv const VOICES: u64 = 64
 /// Frames between questions to the song. Events still start on their exact frame.
 priv const BLOCK: u64 = 128
@@ -94,7 +95,33 @@ priv struct Voice {
     lpf: Option<f32> = .None
     lpq: f32 = 0.7
     lpenv: f32 = 0.0
+    /// The filter's own attack, decay, sustain and release, once any of them is set.
+    lp_shape: Option<Shape> = .None
     hpf: Option<f32> = .None
+    bpf: Option<f32> = .None
+    /// The pitch right now, after vibrato and the pitch envelope.
+    bent: f32 = 0.0
+    vib: f32 = 0.0
+    vibmod: f32 = 0.0
+    penv: f32 = 0.0
+    pattack: f32 = 0.0
+    pdecay: f32 = 0.0
+    fm: f32 = 0.0
+    fmh: f32 = 1.0
+    fm_shape: Shape = Shape {}
+    /// With FM: how far through its wave the oscillator is, how far that is moved, and the
+    /// phase of the wave that moves it.
+    turn: f32 = 0.0
+    bend_from: f32 = 0.0
+    bend_turn: f32 = 0.0
+    noise: f32 = 0.0
+    tremolo: f32 = 0.0
+    tremolo_depth: f32 = 0.0
+    /// Holds each sample for this many frames.
+    coarse: u32 = 1
+    kept_l: f32 = 0.0
+    kept_r: f32 = 0.0
+    orbit: u64 = 1
     distort: f32 = 0.0
     crush: f32 = 0.0
     room: f32 = 0.0
@@ -109,7 +136,32 @@ priv struct Voice {
     tone_env: f32 = 0.0
     low: audio.CytomicSvf = audio.CytomicSvf {}
     high: audio.CytomicSvf = audio.CytomicSvf {}
+    band: audio.CytomicSvf = audio.CytomicSvf {}
     hiss: audio.CytomicSvf = audio.CytomicSvf {}
+}
+
+/// Attack, decay and release times in seconds, and a sustain level.
+@derive(Copy)
+priv struct Shape {
+    attack: f32 = 0.002
+    decay: f32 = 0.05
+    sustain: f32 = 1.0
+    release: f32 = 0.05
+}
+
+/// Groups of sounds that a `duckorbit` can turn down.
+priv const ORBITS: u64 = 16
+
+/// Turns an orbit down when a sound with `duckorbit` starts, then lets it back up.
+@derive(Copy)
+priv struct Duck {
+    /// Frames since the hit, once there was one.
+    age: Option<u32> = .None
+    /// Frames until the next hit starts.
+    wait: u64 = 0
+    depth: f32 = 0.0
+    attack: f32 = 0.1
+    level: f32 = 1.0
 }
 
 /// A step of the song text that sounds from `begin` until `end`, in output frames.
@@ -137,6 +189,7 @@ pub struct Engine {
     edge: Time = Time {}
     started: u64 = 0
     room_size: f64 = 2.0
+    ducks: [Duck; 16] = [Duck {}; 16]
     /// Set when the song is too dense to keep up with. It stays silent until the next version.
     halted: bool = false
     /// Nothing starts at or after this cycle.
@@ -292,13 +345,37 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         decay: bounded(c, DECAY, 0.05, 0.001, 60.0)
         sustain: bounded(c, SUSTAIN, sustain, 0.0, 1.0)
         release: bounded(c, RELEASE, if source == .Pluck { 0.25 } else { 0.02 }, 0.004, 60.0)
-        level: level * gain
+        level: level * gain * bounded(c, POSTGAIN, 1.0, 0.0, 4.0)
         left
         right
         lpf: optional(c, LPF, 20.0, 20_000.0)
         lpq: bounded(c, LPQ, 0.7, 0.5, 40.0)
         lpenv: bounded(c, LPENV, 0.0, -8.0, 8.0)
+        lp_shape: if c.has(LPATTACK) || c.has(LPDECAY) || c.has(LPSUSTAIN) || c.has(LPRELEASE) {
+            .Some(shape_of(c, LPATTACK, LPDECAY, LPSUSTAIN, if c.has(LPDECAY) { 0.0 } else { 1.0 }, LPRELEASE))
+        } else {
+            .None
+        }
         hpf: optional(c, HPF, 20.0, 20_000.0)
+        bpf: optional(c, BPF, 20.0, 20_000.0)
+        bent: hz * speed
+        vib: bounded(c, VIB, 0.0, 0.0, 100.0)
+        vibmod: bounded(c, VIBMOD, 0.5, -48.0, 48.0)
+        penv: bounded(c, PENV, 0.0, -96.0, 96.0)
+        pattack: bounded(c, PATTACK, 0.001, 0.001, 60.0)
+        pdecay: bounded(c, PDECAY, 0.1, 0.001, 60.0)
+        fm: bounded(c, FM, 0.0, 0.0, 100.0)
+        fmh: bounded(c, FMH, 1.0, 0.0, 64.0)
+        fm_shape: shape_of(c, FMATTACK, FMDECAY, FMSUSTAIN, if c.has(FMDECAY) { 0.0 } else { 1.0 }, RELEASE)
+        noise: bounded(c, NOISE, 0.0, 0.0, 1.0)
+        tremolo: if c.has(TREMOLOSYNC) {
+            bounded(c, TREMOLOSYNC, 0.0, 0.0, 256.0) * e.song.cps.to_f32()
+        } else {
+            bounded(c, TREMOLO, 0.0, 0.0, 1000.0)
+        }
+        tremolo_depth: bounded(c, TREMOLODEPTH, 1.0, 0.0, 1.0)
+        coarse: bounded(c, COARSE, 1.0, 1.0, 512.0).to_u32()
+        orbit: bounded(c, ORBIT, 1.0, 0.0, (ORBITS - 1).to_f64()).to_u64()
         distort: bounded(c, DISTORT, 0.0, 0.0, 20.0)
         crush: bounded(c, CRUSH, 0.0, 0.0, 16.0)
         room: bounded(c, ROOM, 0.0, 0.0, 1.0)
@@ -327,8 +404,16 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         e.plucks[slot].reset()
         e.plucks[slot].trigger(v.hz, 0.9, 0.0, 0.25, 0.18, 0.62, 0.0, e.started)
     }
-    if v.hpf is .Some(cut) { v.high.set_params(cut, 0.7) }
+    if v.hpf is .Some(cut) { v.high.set_params(cut, bounded(c, HPQ, 0.7, 0.5, 40.0)) }
+    if v.bpf is .Some(cut) { v.band.set_params(cut, bounded(c, BPQ, 1.0, 0.5, 40.0)) }
     e.voices[slot] = v
+
+    if c.has(DUCKORBIT) {
+        let k = bounded(c, DUCKORBIT, 1.0, 0.0, (ORBITS - 1).to_f64()).to_u64()
+        e.ducks[k].wait = wait + 1
+        e.ducks[k].depth = bounded(c, DUCKDEPTH, 1.0, 0.0, 1.0)
+        e.ducks[k].attack = bounded(c, DUCKATTACK, 0.1, 0.003, 60.0)
+    }
 
     // The reverb and the delay are shared, so the latest event that sets them wins.
     if c.has(SIZE) && c.value_or(SIZE, 0.0) != e.room_size {
@@ -340,27 +425,84 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
     }
 }
 
+priv fn shape_of(c: Controls, attack: u64, decay: u64, sustain: u64, level: f64, release: u64) -> Shape {
+    Shape {
+        attack: bounded(c, attack, 0.002, 0.001, 60.0)
+        decay: bounded(c, decay, 0.1, 0.001, 60.0)
+        sustain: bounded(c, sustain, level, 0.0, 1.0)
+        release: bounded(c, release, 0.05, 0.004, 60.0)
+    }
+}
+
 /// How much a decay with time constant `seconds` leaves after `frames` frames.
 priv fn fade(seconds: f32, frames: f32) -> f32 {
     let x: f32 = 0.0 - frames / (seconds * RATE_F)
     audio.fast_exp(x)
 }
 
-/// Attack, decay, sustain and release, as a level in `0..1`. A finished voice gives `.None`.
+/// The level in `0..1` at `t` seconds, for a sound held for `held` seconds.
+priv fn Shape.at(s: Shape, t: f32, held: f32) -> f32 {
+    let at = if t < held { t } else { held }
+    let up = if at < s.attack {
+        at / s.attack
+    } else if at < s.attack + s.decay {
+        1.0 - (1.0 - s.sustain) * (at - s.attack) / s.decay
+    } else {
+        s.sustain
+    }
+    if t < held { return up }
+    let left = 1.0 - (t - held) / s.release
+    if left <= 0.0 { 0.0 } else { up * left * left }
+}
+
+/// The loudness envelope. A finished voice gives `.None`.
 priv fn Voice.envelope(v: Voice) -> Option<f32> {
     let t = v.age.to_f32() / RATE_F
     let held = v.hold.to_f32() / RATE_F
-    let at = if t < held { t } else { held }
-    let up = if at < v.attack {
-        at / v.attack
-    } else if at < v.attack + v.decay {
-        1.0 - (1.0 - v.sustain) * (at - v.attack) / v.decay
-    } else {
-        v.sustain
+    if t >= held + v.release { return .None }
+    let shape = Shape { attack: v.attack, decay: v.decay, sustain: v.sustain, release: v.release }
+    .Some(shape.at(t, held))
+}
+
+/// Updates the pitch for vibrato and the pitch envelope.
+priv fn Voice.bend(mut v: Voice) {
+    let t = v.age.to_f32() / RATE_F
+    let semitones: f32 = 0.0
+    if v.vib > 0.0 {
+        let turns = t * v.vib
+        semitones += v.vibmod * std.f32.sin(TAU * (turns - std.f32.floor(turns)))
     }
-    if t < held { return .Some(up) }
-    let left = 1.0 - (t - held) / v.release
-    if left <= 0.0 { .None } else { .Some(up * left * left) }
+    if v.penv != 0.0 {
+        let left = if t < v.pattack { t / v.pattack } else { std.f32.max(1.0 - (t - v.pattack) / v.pdecay, 0.0) }
+        semitones += v.penv * left
+    }
+    v.bent = v.hz * std.f32.exp2(semitones / 12.0)
+}
+
+/// One sample of a plain wave, with another wave bending its pitch when `fm` is set.
+priv fn Voice.step_wave(mut v: Voice, shape: audio.OscShape) -> f32 {
+    if v.fm <= 0.0 { return v.osc.step(shape, v.bent, 0.5) }
+    let depth = v.fm * v.fm_shape.at(v.age.to_f32() / RATE_F, v.hold.to_f32() / RATE_F)
+    let wave = depth * std.f32.sin(TAU * v.bend_turn)
+    v.bend_turn += v.bent * v.fmh / RATE_F
+    v.bend_turn -= std.f32.floor(v.bend_turn)
+    // Moving the phase gives the same sound as moving the pitch, and never pulls it out of tune.
+    let before = v.turn + v.bend_from
+    v.turn += v.bent / RATE_F
+    v.bend_from = wave / TAU
+    let at = v.turn + v.bend_from
+    let step = audio.clamp_f32((at - before).abs(), 0.00001, 0.45)
+    v.turn -= std.f32.floor(v.turn)
+    at -= std.f32.floor(at)
+    match shape {
+        .Sine => std.f32.sin(TAU * at)
+        .Tri => if at < 0.25 { 4.0 * at } else if at < 0.75 { 2.0 - 4.0 * at } else { 4.0 * at - 4.0 }
+        .Saw => 2.0 * at - 1.0 - audio.poly_blep(at, step)
+        _ => {
+            let half = if at < 0.5 { at + 0.5 } else { at - 0.5 }
+            (if at < 0.5 { 1.0 } else { -1.0 }) + audio.poly_blep(at, step) - audio.poly_blep(half, step)
+        }
+    }
 }
 
 priv fn Voice.step_drum(mut v: Voice) -> Option<f32> {
@@ -397,6 +539,21 @@ priv fn Voice.step_drum(mut v: Voice) -> Option<f32> {
     .Some(out * ramp)
 }
 
+priv fn Duck.step(mut d: Duck) {
+    if d.wait > 0 {
+        d.wait -= 1
+        if d.wait == 0 { d.age = .Some(0) }
+    }
+    if d.age is .Some(age) {
+        let back = age.to_f32() / (d.attack * RATE_F)
+        let goal = if back >= 1.0 { 1.0 } else { 1.0 - d.depth * (1.0 - back) }
+        // Gliding over about a millisecond avoids a click.
+        d.level += (goal - d.level) * 0.02
+        d.age = if back >= 2.0 { .None } else { .Some(age + 1) }
+        if back >= 2.0 { d.level = 1.0 }
+    }
+}
+
 /// Mixes one frame of every voice into `out`. `i` is the frame's place in the block.
 priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
     let dry_l: f32 = 0.0
@@ -405,6 +562,7 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
     let room_r: f32 = 0.0
     let echo_l: f32 = 0.0
     let echo_r: f32 = 0.0
+    for k in 0..ORBITS { e.ducks[k].step() }
     for k in 0..VOICES {
         if !e.voices[k].active || i < e.voices[k].wait { continue }
         let v = e.voices[k]
@@ -424,13 +582,14 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
                 continue
             }
             env = level
+            if (v.vib > 0.0 || v.penv != 0.0) && v.age % CONTROL_EVERY == 0 { v.bend() }
             match v.source {
                 .Osc(shape) => {
-                    l = v.osc.step(shape, v.hz, 0.5)
+                    l = v.step_wave(shape)
                     r = l
                 }
                 .Supersaw => {
-                    let (a, b) = e.saws[k].step(v.hz, v.detune, 0.8)
+                    let (a, b) = e.saws[k].step(v.bent, v.detune, 0.8)
                     l = a
                     r = b
                 }
@@ -445,10 +604,20 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
                 }
             }
         }
+        if v.noise > 0.0 {
+            let hiss = v.noise * audio.rng_bipolar(mut v.seed)
+            l += hiss
+            r += hiss
+        }
         // Filters run on one channel: only the supersaw is stereo, and it folds down when filtered.
         if v.lpf is .Some(cut) {
             if v.age % CONTROL_EVERY == 0 {
-                let sweep = v.lpenv * fade(v.decay * 0.6 + 0.04, v.age.to_f32())
+                let open = if v.lp_shape is .Some(shape) {
+                    shape.at(v.age.to_f32() / RATE_F, v.hold.to_f32() / RATE_F)
+                } else {
+                    fade(v.decay * 0.6 + 0.04, v.age.to_f32())
+                }
+                let sweep = v.lpenv * open
                 v.low.set_params(audio.clamp_f32(cut * audio.fast_exp2(sweep), 20.0, 20_000.0), v.lpq)
             }
             l = v.low.step(.LowPass, 0.5 * (l + r))
@@ -457,6 +626,18 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
         if v.hpf is .Some(_) {
             l = v.high.step(.HighPass, 0.5 * (l + r))
             r = l
+        }
+        if v.bpf is .Some(_) {
+            l = v.band.step(.BandPass, 0.5 * (l + r))
+            r = l
+        }
+        if v.coarse > 1 {
+            if v.age % v.coarse == 0 {
+                v.kept_l = l
+                v.kept_r = r
+            }
+            l = v.kept_l
+            r = v.kept_r
         }
         if v.distort > 0.0 {
             let push = 1.0 + v.distort * 3.0
@@ -468,7 +649,12 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
             l = std.f32.round(l * steps) / steps
             r = std.f32.round(r * steps) / steps
         }
-        let amp = env * v.level
+        let amp = env * v.level * e.ducks[v.orbit].level
+        if v.tremolo > 0.0 {
+            let turns = v.age.to_f32() / RATE_F * v.tremolo
+            let dip = 0.5 - 0.5 * std.f32.cos(TAU * (turns - std.f32.floor(turns)))
+            amp *= 1.0 - v.tremolo_depth * dip
+        }
         l *= amp * v.left
         r *= amp * v.right
         dry_l += l

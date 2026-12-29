@@ -49,7 +49,36 @@ pub enum Join {
 
 /// Operations whose amount can itself be a pattern.
 @derive(Copy, Eq)
-pub enum Warp { Fast, Slow, Late, Early, Ply, Iter, Segment, RepeatCycles, Degrade, KeepDegraded }
+pub enum Warp {
+    Fast
+    Slow
+    Late
+    Early
+    Ply
+    Iter
+    IterBack
+    Segment
+    RepeatCycles
+    /// Fills each cycle by repeating its first part, or its last part when negative.
+    Linger
+    /// Moves the start of each event later by a fraction of its length.
+    Press
+    Degrade
+    KeepDegraded
+}
+
+/// How a picked pattern lines up with the step that picked it.
+@derive(Copy, Eq)
+pub enum Pick {
+    /// It runs on underneath, and is heard while picked.
+    Through
+    /// It starts over from its first cycle.
+    Restart
+    /// It starts over from the top of the cycle it has reached.
+    Reset
+    /// One cycle of it fits inside the step.
+    Squeeze
+}
 
 @derive(Copy)
 priv struct Step { pat: Pat, begin: Time, end: Time }
@@ -73,6 +102,14 @@ priv enum Node {
     Floor(Pat)
     Control { pat: Pat, slot: u64 }
     Scale { pat: Pat, name: Pat }
+    /// Plays the pattern whose number `index` gives. Numbers wrap round, or else stop at the ends.
+    Picked { how: Pick, wraps: bool, index: Pat, first: u64, count: u64 }
+    /// Plays the notes of each chord one at a time, in the order `index` gives.
+    Arp { pat: Pat, index: Pat }
+    /// The piece `begin..end` of each cycle, stretched to fill it.
+    Zoom { pat: Pat, begin: Time, end: Time }
+    /// Loops `cycles` cycles from `begin`.
+    Ribbon { pat: Pat, begin: Time, cycles: Time }
 }
 
 /// Most nodes a song may hold.
@@ -242,6 +279,35 @@ pub fn Song.control(mut s: Song, slot: u64, pat: Pat) -> Pat { s.push(.Control {
 
 /// Turns scale degrees into notes.
 pub fn Song.scale(mut s: Song, pat: Pat, name: Pat) -> Pat { s.push(.Scale { pat, name }) }
+
+/// Plays `pats[index]`.
+pub fn Song.pick(mut s: Song, how: Pick, wraps: bool, index: Pat, pats: [Pat]) -> Pat {
+    if pats.len() == 0 { return s.silence() }
+    let first = s.push_steps(pats)
+    s.push(.Picked { how, wraps, index, first, count: pats.len() })
+}
+
+/// Plays the notes of each chord in `pat` one at a time, in the order `index` gives.
+pub fn Song.arp(mut s: Song, pat: Pat, index: Pat) -> Pat { s.push(.Arp { pat, index }) }
+
+/// Stretches the piece `begin..end` of each cycle to fill it.
+pub fn Song.zoom(mut s: Song, pat: Pat, begin: Time, end: Time) -> Pat {
+    if !begin.lt(end) { return s.silence() }
+    s.push(.Zoom { pat, begin, end })
+}
+
+/// Squeezes each cycle into the piece `begin..end` of itself, with silence around it.
+pub fn Song.compress(mut s: Song, pat: Pat, begin: Time, end: Time) -> Pat {
+    if begin.num < 0 || !begin.lt(end) || !end.le(Time.int(1)) { return s.silence() }
+    let quiet = s.silence()
+    s.weighted([quiet, pat, quiet], [begin, end.sub(begin), Time.int(1).sub(end)])
+}
+
+/// Loops `cycles` cycles of `pat` from `begin`.
+pub fn Song.ribbon(mut s: Song, pat: Pat, begin: Time, cycles: Time) -> Pat {
+    if cycles.num <= 0 { return s.silence() }
+    s.push(.Ribbon { pat, begin, cycles })
+}
 
 /// A query in progress.
 struct Run {
@@ -453,6 +519,83 @@ priv fn query_node(s: Song, node: Node, span: Span, mut run: Run) {
                 }
             }
         }
+        .Picked { how, wraps, index, first, count } => {
+            for h in collect(s, index, span, mut run) {
+                let n = count.to_i64()
+                let k = match h.value {
+                    .Num(x) => std.f64.floor(x).to_i64()
+                    .Word(_) => if is_true(s, h.value) { 1 } else { 0 }
+                    .Sound(_) => continue
+                }
+                let i = if wraps { wrap(k, n) } else { std.num.max(0, std.num.min(k, n - 1)) }
+                query_picked(s, how, s.steps[first + i.to_u64()].pat, h, mut run)
+            }
+        }
+        .Arp { pat, index } => {
+            let notes = collect(s, pat, span, mut run)
+            for i in 0..notes.len() {
+                let whole = notes[i].extent()
+                let chord: Vec<Hap> = []
+                let seen = false
+                for k in 0..notes.len() {
+                    if notes[k].extent() != whole || !spend(mut run) { continue }
+                    if k < i { seen = true }
+                    chord.push(notes[k])
+                }
+                if seen { continue }
+                for h in collect(s, index, notes[i].part, mut run) {
+                    if h.value is .Num(x) {
+                        let k = wrap(std.f64.floor(x).to_i64(), chord.len().to_i64())
+                        emit(mut run, Hap { value: chord[k.to_u64()].value, ..h })
+                    }
+                }
+            }
+        }
+        .Zoom { pat, begin, end } => each_cycle(span, mut run) { cycle, part, run =>
+            let base = Time.int(cycle)
+            let rate = end.sub(begin)
+            query_scaled(s, pat, rate, base.add(begin).sub(base.mul(rate)), part, mut run)
+        }
+        .Ribbon { pat, begin, cycles } => {
+            let k = span.begin.div(cycles).floor()
+            while spend(mut run) {
+                let from = cycles.mul(Time.int(k))
+                if span.end.le(from) { break }
+                let lap = Span { begin: from, end: from.add(cycles) }
+                if lap.overlap(span) is .Some(part) {
+                    query_cut(s, pat, begin.sub(from), lap, part, mut run)
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+/// Plays `pat` moved by `offset`, with every event cut to fit inside `limit`.
+priv fn query_cut(s: Song, pat: Pat, offset: Time, limit: Span, span: Span, mut run: Run) {
+    let from = run.out.len()
+    query_scaled(s, pat, Time.int(1), offset, span, mut run)
+    for i in from..run.out.len() {
+        if run.out[i].whole is .Some(w) { run.out[i].whole = w.overlap(limit) }
+    }
+}
+
+/// Adds what a picked pattern plays during `at`.
+priv fn query_picked(s: Song, how: Pick, pat: Pat, at: Hap, mut run: Run) {
+    let whole = at.extent()
+    let one = Time.int(1)
+    match how {
+        .Through => query(s, pat, at.part, mut run)
+        .Restart | .Reset => {
+            let base = if how == .Reset { Time.int(whole.begin.floor()) } else { Time {} }
+            query_cut(s, pat, base.sub(whole.begin), whole, at.part, mut run)
+        }
+        .Squeeze => {
+            // The cycle the step starts in, squeezed into the step.
+            let rate = one.div(whole.length())
+            let offset = Time.int(whole.begin.floor()).sub(whole.begin.mul(rate))
+            query_scaled(s, pat, rate, offset, at.part, mut run)
+        }
     }
 }
 
@@ -541,6 +684,40 @@ priv fn query_warp(s: Song, op: Warp, pat: Pat, x: f64, seed: u64, span: Span, m
                 let turn = wrap(cycle, n)
                 let offset = Time.new(turn, n).add(Time.int((cycle - turn) / n - cycle))
                 query_scaled(s, pat, Time.int(1), offset, part, mut run)
+            }
+        }
+        .IterBack => {
+            let n = x.to_i64()
+            if n < 1 { return }
+            each_cycle(span, mut run) { cycle, part, run =>
+                let turn = wrap(cycle, n)
+                let offset = Time.new(0 - turn, n).add(Time.int((cycle - turn) / n - cycle))
+                query_scaled(s, pat, Time.int(1), offset, part, mut run)
+            }
+        }
+        .Linger => {
+            // Each repeat plays the piece from the pattern's next cycle, as in Strudel.
+            let size = Time.from_f64(x.abs())
+            if size.num <= 0 || Time.int(1).lt(size) { return }
+            let start = if x < 0.0 { Time.int(1).sub(size) } else { zero }
+            let k = span.begin.div(size).floor()
+            while spend(mut run) {
+                let from = size.mul(Time.int(k))
+                if span.end.le(from) { break }
+                let lap = Span { begin: from, end: from.add(size) }
+                if lap.overlap(span) is .Some(piece) {
+                    query_scaled(s, pat, Time.int(1), Time.int(k).add(start).sub(from), piece, mut run)
+                }
+                k += 1
+            }
+        }
+        .Press => {
+            let by = Time.from_f64(x)
+            if by.num < 0 || !by.lt(Time.int(1)) { return }
+            for h in collect(s, pat, span, mut run) {
+                let whole = h.extent()
+                let late = Span { begin: whole.begin.add(whole.length().mul(by)), end: whole.end }
+                if late.overlap(h.part) is .Some(part) { emit(mut run, Hap { whole: .Some(late), part, ..h }) }
             }
         }
         .RepeatCycles => {
@@ -666,7 +843,17 @@ priv fn to_control(s: Song, slot: u64, v: Value, mut run: Run) -> Option<Value> 
                 for i in 0..s.words.len() {
                     if s.words[i] == text[..colon] { c.put(S, i.to_f64()) }
                 }
-                if colon < text.len() { c.put(N, std.num.parse_f64(text[colon + 1..]) ?? 0.0) }
+                // A third part is the gain, as in `hh:4:0.2`.
+                if colon < text.len() {
+                    let k: u64 = 0
+                    let extra = text[colon + 1..].clone()
+                    for piece in extra.split(":") {
+                        let x = read_number(piece) ?? 0.0
+                        if k == 0 { c.put(N, x) }
+                        if k == 1 { c.put(GAIN, x) }
+                        k += 1
+                    }
+                }
             } else if slot == NOTE && parse_note(text) is .Some(midi) {
                 c.put(NOTE, midi)
             } else {

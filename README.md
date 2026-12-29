@@ -62,24 +62,53 @@ A song is any text file, so `strigoi my-song.strigoi` works from any folder.
 | `hh?`, `hh?0.2` | drop at random |
 | `{a b c}%4` | four steps per cycle from three |
 | `0 .. 7` | count, inside one step |
-| `sd:2` | variation 2 |
+| `sd:2`, `sd:2:.5` | variation 2, at gain .5 |
 
 Numbers in most functions can be patterns too: `.fast("<1 2>")`.
 
 **Sounds:** `bd sd cp hh oh rim lt mt ht cr rd cb sh`, `sine sawtooth square triangle supersaw white pluck`. `piano` plays `pluck`.
 
-**Controls:** `s n note gain velocity pan lpf lpq lpenv hpf attack decay sustain release adsr clip speed detune room size delay delaytime delayfeedback distort crush`
+**Controls**
 
-**Functions:** `fast slow early late rev palindrome ply iter segment repeatCycles every lastOf chunk off echo superimpose layer jux sometimes often rarely sometimesBy degrade degradeBy struct mask euclid euclidRot add sub mul div range scale transpose hurry stack cat seq arrange`
+| For | Names |
+|---|---|
+| Notes | `s n note gain velocity postgain pan clip speed detune` |
+| Volume over time | `attack decay sustain release adsr tremolo tremolosync tremolodepth` |
+| Filters | `lpf lpq hpf hpq bpf bpq` |
+| Filter over time | `lpenv lpattack lpdecay lpsustain lprelease` |
+| Pitch over time | `vib vibmod penv pattack pdecay` |
+| FM | `fm fmh fmattack fmdecay fmsustain` |
+| Dirt | `distort crush coarse noise` |
+| Space | `room size delay delaytime delayfeedback` |
+| Sidechain | `orbit duckorbit duckattack duckdepth` |
 
-**Signals:** `sine cosine saw isaw tri square rand perlin irand(n)`
+`s("bd*4").duckorbit(2)` turns down every sound with `.orbit(2)` on each kick.
+
+**Functions**
+
+| For | Names |
+|---|---|
+| Speed and time | `fast slow early late hurry cpm swing swingBy ply segment inside outside` |
+| Order | `rev palindrome iter iterBack brak press pressBy` |
+| Pieces of a cycle | `zoom compress linger fastGap ribbon repeatCycles` |
+| Now and then | `every firstOf lastOf when chunk chunkBack fastChunk` |
+| By chance | `sometimes often rarely almostNever almostAlways sometimesBy someCycles someCyclesBy degrade degradeBy` |
+| Layers | `off echo stut superimpose layer jux juxBy` |
+| Rhythm | `struct mask euclid euclidRot reset restart` |
+| Choosing | `pick pickmod pickRestart pickReset inhabit pickF arp` |
+| Numbers and notes | `add sub mul div range scale transpose` |
+| Building | `stack cat seq stepcat arrange run chooseCycles` |
+
+**Signals:** `sine cosine saw isaw tri square rand perlin irand(n) brand brandBy(p)`. Add a `2`, as in `sine2`, to run from -1 to 1.
 
 `setcpm(30)` sets cycles per minute. `name:` starts a part, `_name:` mutes it, and `let` names a value.
 
 ## Different from Strudel
 
-- No sample packs, `voicing`, `vowel`, `bank` or `orbit` effects yet. `bank` and `orbit` are accepted and ignored.
-- Reverb and delay settings are shared by the whole song.
+- No sample packs, chord `voicing` or `vowel` yet. `bank` is accepted and ignored.
+- Reverb and delay settings are shared by the whole song, not kept per orbit, and ducking does not turn down their tails.
+- FM, vibrato and the pitch envelope do not change drums or `pluck`.
+- `pick` and its relatives take a list, not named patterns.
 - A rhythm with more hits than steps, such as `bd(8,5)`, fills every step.
 - Random choices differ from Strudel's, but repeat the same way every time.
 - `.add("7")` on notes adds semitones; Strudel asks for `.add(note("7"))`, which works here too.
@@ -87,7 +116,7 @@ Numbers in most functions can be patterns too: `.fast("<1 2>")`.
 ## Use it from Blood
 
 ```sh
-blood pkg add github:dylangroos/strigoi@v0.1.0
+blood pkg add github:dylangroos/strigoi@v0.2.0
 ```
 
 There is nothing to approve: the library has no access to files, the network or anything else on the computer. A complete `main.blood` for an app made with `blood new app`:

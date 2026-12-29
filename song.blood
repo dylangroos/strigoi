@@ -365,6 +365,19 @@ priv fn lookup(r: Reader, mut s: Song, name: str, at: u64) -> Val fails { Proble
         i -= 1
         if r.env[i].name == name { return r.env[i].val.clone() }
     }
+    // `sine2` runs from -1 to 1, where `sine` runs from 0 to 1.
+    if name is "sine2" | "cosine2" | "saw2" | "isaw2" | "tri2" | "square2" | "rand2" {
+        if lookup(r, mut s, name[..name.len() - 1].clone(), at)? is .Pattern(p) {
+            let two = s.num(2.0)
+            let one = s.num(1.0)
+            let wide = s.join(.Mul, p, two)
+            return .Pattern(s.join(.Sub, wide, one))
+        }
+    }
+    if name == "brand" {
+        let half = s.num(0.5)
+        return .Pattern(coin(mut s, half))
+    }
     let wave: Wave = match name {
         "silence" => return .Pattern(s.silence())
         "sine" => .Sine
@@ -436,12 +449,17 @@ priv fn apply(mut r: Reader, mut s: Song, f: Val, x: Pat, at: u64) -> Pat fails 
 /// How many arguments a method needs when it is written as a function of its pattern.
 priv fn method_size(name: str) -> Option<u64> {
     match name {
-        "rev" | "degrade" | "palindrome" | "floor" => .Some(0)
+        "rev" | "degrade" | "palindrome" | "floor" | "press" | "brak" | "hush" => .Some(0)
         "fast" | "slow" | "early" | "late" | "ply" | "iter" | "segment" | "seg" | "repeatCycles" | "degradeBy" | "hurry"
             | "add" | "sub" | "mul" | "div" | "struct" | "mask" | "scale" | "transpose" | "jux"
-            | "sometimes" | "often" | "rarely" | "adsr" => .Some(1)
-        "range" | "every" | "firstOf" | "lastOf" | "off" | "euclid" | "sometimesBy" | "chunk" => .Some(2)
-        "echo" | "euclidRot" => .Some(3)
+            | "sometimes" | "often" | "rarely" | "almostNever" | "almostAlways" | "never" | "always" | "someCycles"
+            | "adsr" | "iterBack" | "iterback" | "linger" | "fastGap" | "fastgap" | "pressBy" | "swing" | "cpm" | "arp"
+            | "reset" | "restart" | "pick" | "pickmod" | "pickRestart" | "pickmodRestart" | "pickReset" | "pickmodReset"
+            | "inhabit" | "pickSqueeze" | "inhabitmod" | "pickmodSqueeze" => .Some(1)
+        "range" | "every" | "firstOf" | "lastOf" | "off" | "euclid" | "sometimesBy" | "someCyclesBy" | "chunk" | "slowChunk"
+            | "slowchunk" | "chunkBack" | "chunkback" | "fastChunk" | "fastchunk" | "when" | "juxBy" | "juxby" | "swingBy"
+            | "inside" | "outside" | "zoom" | "compress" | "ribbon" | "rib" | "pickF" | "pickmodF" => .Some(2)
+        "echo" | "stut" | "euclidRot" => .Some(3)
         _ => .None
     }
 }
@@ -470,6 +488,24 @@ priv fn call(mut r: Reader, mut s: Song, name: str, move args: Vec<Val>, at: u64
             return .Pattern(s.seq(pats))
         }
         "arrange" => return arrange(mut s, args, at)?
+        "stepcat" | "timeCat" | "timecat" => return stepcat(mut s, args, at)?
+        "chooseCycles" | "randcat" => {
+            let pats = to_pats(mut s, args, at)?
+            return .Pattern(s.choose(pats))
+        }
+        "run" => {
+            if args.len() != 1 { fail Problem { at, what: "`run` takes one number" } }
+            let count = to_pat(mut s, args[0], at)?
+            let ramp = s.signal(.Saw)
+            let scaled = s.join(.Mul, ramp, count)
+            let whole = s.floor(scaled)
+            return .Pattern(s.warp(.Segment, whole, count))
+        }
+        "brandBy" => {
+            if args.len() != 1 { fail Problem { at, what: "`brandBy` takes one number" } }
+            let chance = to_pat(mut s, args[0], at)?
+            return .Pattern(coin(mut s, chance))
+        }
         "irand" => {
             if args.len() != 1 { fail Problem { at, what: "`irand` takes one number" } }
             let top = to_pat(mut s, args[0], at)?
@@ -528,6 +564,129 @@ priv fn arrange(mut s: Song, sections: Vec<Val>, at: u64) -> Val fails { Problem
     .Pattern(s.slow(all, total))
 }
 
+/// `stepcat([3, a], [1, b])`: steps in one cycle, each as wide as its number.
+priv fn stepcat(mut s: Song, steps: Vec<Val>, at: u64) -> Val fails { Problem } {
+    let pats: Vec<Pat> = []
+    let weights: Vec<Time> = []
+    for step in steps {
+        if step is .List(pair) && pair.len() == 2 {
+            let width = Time.from_f64(to_number(s, pair[0], at)?)
+            if width.num <= 0 { fail Problem { at, what: "a step's width must be above zero" } }
+            weights.push(width)
+            pats.push(to_pat(mut s, pair[1], at)?)
+        } else {
+            weights.push(Time.int(1))
+            pats.push(to_pat(mut s, step, at)?)
+        }
+    }
+    .Pattern(s.weighted(pats, weights))
+}
+
+/// 1 with probability `chance`, and otherwise 0.
+priv fn coin(mut s: Song, chance: Pat) -> Pat {
+    // `floor(rand - chance)` is -1 below the chance and 0 above it.
+    let noise = s.signal(.Rand)
+    let moved = s.join(.Sub, noise, chance)
+    let low = s.floor(moved)
+    let minus = s.num(-1.0)
+    s.join(.Mul, low, minus)
+}
+
+/// The patterns of a list, or the single pattern that `val` is.
+priv fn choices(mut s: Song, val: Val, at: u64) -> Vec<Pat> fails { Problem } {
+    if val is .List(items) {
+        let pats: Vec<Pat> = []
+        for x in items { pats.push(to_pat(mut s, x, at)?) }
+        return pats
+    }
+    fail Problem { at, what: "this needs a list, like `[a, b]`" }
+}
+
+priv fn inside(mut r: Reader, mut s: Song, x: Pat, by: f64, f: Val, at: u64) -> Pat fails { Problem } {
+    if !(by > 0.0) { fail Problem { at, what: "this needs a number above zero" } }
+    let slowed = s.slow(x, by)
+    let changed = apply(mut r, mut s, f, slowed, at)?
+    s.fast(changed, by)
+}
+
+/// Cuts each cycle into `n` slices and delays the second half of each by `amount` of that half.
+priv fn swing(mut s: Song, x: Pat, amount: Pat, n: f64, at: u64) -> Pat fails { Problem } {
+    if !(n > 0.0) { fail Problem { at, what: "swing needs a number above zero" } }
+    let on = s.num(1.0)
+    let off = s.num(0.0)
+    let first = s.seq([on, off])
+    let second = s.seq([off, on])
+    let first_gate = s.fast(first, n)
+    let second_gate = s.fast(second, n)
+    let shift = if s.constant(amount) is .Some(by) {
+        s.num(by / (2.0 * n))
+    } else {
+        let slices = s.num(2.0 * n)
+        let per_slice = s.fast(amount, n)
+        s.join(.Div, per_slice, slices)
+    }
+    let straight = s.mask(x, first_gate)
+    let offbeat = s.mask(x, second_gate)
+    let late = s.warp(.Late, offbeat, shift)
+    s.stack([straight, late])
+}
+
+/// Applies `f` to a different slice of `n` each cycle, forwards or `back`wards.
+priv fn chunk(mut r: Reader, mut s: Song, x: Pat, count: Val, f: Val, back: bool, hold: bool, at: u64) -> Pat fails { Problem } {
+    let n = to_number(s, count, at)?.to_i64()
+    if n < 1 || n > 64 { fail Problem { at, what: "`chunk` needs a count from 1 to 64" } }
+    let gates: Vec<Pat> = []
+    let on = s.num(1.0)
+    let off = s.num(0.0)
+    for i in 0..n {
+        let row: Vec<Pat> = Vec.filled(n.to_u64(), off)
+        row[(if back { (n - i) % n } else { i }).to_u64()] = on
+        gates.push(s.seq(row))
+    }
+    let inside = s.cat(gates)
+    let flipped = s.join(.Sub, inside, on)
+    let times = s.num(n.to_f64())
+    let held = if hold { s.warp(.RepeatCycles, x, times) } else { x }
+    let changed = apply(mut r, mut s, f, held, at)?
+    let a = s.mask(changed, inside)
+    let b = s.mask(held, flipped)
+    s.stack([a, b])
+}
+
+/// Applies `f` to one side, with the two copies `width` apart: 0 is the middle, 1 is hard left and right.
+priv fn jux(mut r: Reader, mut s: Song, x: Pat, width: Pat, f: Val, at: u64) -> Pat fails { Problem } {
+    let changed = apply(mut r, mut s, f, x, at)?
+    let two = s.num(2.0)
+    let half = s.join(.Div, width, two)
+    let side = s.control(PAN, half)
+    let centre = s.num(0.5)
+    let middle = s.control(PAN, centre)
+    let centred = s.join(.Fill, x, middle)
+    let turned = s.join(.Fill, changed, middle)
+    let a = s.join(.Sub, centred, side)
+    let b = s.join(.Add, turned, side)
+    s.stack([a, b])
+}
+
+/// Quieter copies, each `gap` cycles after the one before.
+priv fn echoes(mut s: Song, x: Pat, count: Val, gap: Val, fade: Val, at: u64) -> Pat fails { Problem } {
+    let n = to_number(s, count, at)?.to_u64()
+    let wait = to_number(s, gap, at)?
+    let less = to_number(s, fade, at)?
+    if n > 64 { fail Problem { at, what: "an echo can repeat 64 times at most" } }
+    let pats: Vec<Pat> = []
+    let level: f64 = 1.0
+    for i in 0..std.num.max(n, 1) {
+        let by = s.num(wait * i.to_f64())
+        let later = s.warp(.Late, x, by)
+        let amount = s.num(level)
+        let quiet = s.control(GAIN, amount)
+        pats.push(s.join(.Set, later, quiet))
+        level *= less
+    }
+    s.stack(pats)
+}
+
 /// Applies `f` to the half of `x` picked at random with probability `amount`.
 priv fn sometimes(mut r: Reader, mut s: Song, x: Pat, amount: Pat, f: Val, at: u64) -> Pat fails { Problem } {
     let (kept, dropped) = s.split_at_random(x, amount)
@@ -553,7 +712,7 @@ priv fn method(
     }
     // Display and routing calls from Strudel change nothing here.
     if name is "scope" | "_scope" | "pianoroll" | "_pianoroll" | "punchcard" | "_punchcard" | "color"
-        | "log" | "orbit" | "bank" | "analyze" { return .Pattern(x) }
+        | "log" | "bank" | "analyze" { return .Pattern(x) }
     if name is "layer" | "superimpose" {
         let pats: Vec<Pat> = []
         if name == "superimpose" { pats.push(x) }
@@ -577,6 +736,8 @@ priv fn method(
         "late" => .Some(.Late)
         "ply" => .Some(.Ply)
         "iter" => .Some(.Iter)
+        "iterBack" | "iterback" => .Some(.IterBack)
+        "linger" => .Some(.Linger)
         "segment" | "seg" => .Some(.Segment)
         "repeatCycles" => .Some(.RepeatCycles)
         _ => .None
@@ -654,37 +815,16 @@ priv fn method(
             let changed = apply(mut r, mut s, args[1], x, at)?
             s.switch_every(n, if name == "lastOf" { n - 1 } else { 0 }, changed, x)
         }
-        "chunk" => {
-            // Each cycle plays `n` times, and a different `n`th of it is changed every time.
-            let n = to_number(s, args[0], at)?.to_i64()
-            if n < 1 || n > 64 { fail Problem { at, what: "`.chunk` needs a count from 1 to 64" } }
-            let gates: Vec<Pat> = []
-            let on = s.num(1.0)
-            let off = s.num(0.0)
-            for i in 0..n {
-                let row: Vec<Pat> = Vec.filled(n.to_u64(), off)
-                row[i.to_u64()] = on
-                gates.push(s.seq(row))
-            }
-            let inside = s.cat(gates)
-            let flipped = s.join(.Sub, inside, on)
-            let count = s.num(n.to_f64())
-            let held = s.warp(.RepeatCycles, x, count)
-            let changed = apply(mut r, mut s, args[1], held, at)?
-            let a = s.mask(changed, inside)
-            let b = s.mask(held, flipped)
-            s.stack([a, b])
-        }
+        "chunk" | "slowChunk" | "slowchunk" => chunk(mut r, mut s, x, args[0], args[1], false, true, at)?
+        "chunkBack" | "chunkback" => chunk(mut r, mut s, x, args[0], args[1], true, true, at)?
+        "fastChunk" | "fastchunk" => chunk(mut r, mut s, x, args[0], args[1], false, false, at)?
         "jux" => {
-            let changed = apply(mut r, mut s, args[0], x, at)?
-            // The plain copy moves half a turn left and the changed one half a turn right.
-            let half = s.num(0.5)
-            let middle = s.control(PAN, half)
-            let centred = s.join(.Fill, x, middle)
-            let turned = s.join(.Fill, changed, middle)
-            let a = s.join(.Sub, centred, middle)
-            let b = s.join(.Add, turned, middle)
-            s.stack([a, b])
+            let full = s.num(1.0)
+            jux(mut r, mut s, x, full, args[0], at)?
+        }
+        "juxBy" | "juxby" => {
+            let width = to_pat(mut s, args[0], at)?
+            jux(mut r, mut s, x, width, args[1], at)?
         }
         "off" => {
             let by = to_pat(mut s, args[0], at)?
@@ -692,32 +832,113 @@ priv fn method(
             let changed = apply(mut r, mut s, args[1], later, at)?
             s.stack([x, changed])
         }
-        "echo" => {
-            let count = to_number(s, args[0], at)?.to_u64()
-            let gap = to_number(s, args[1], at)?
-            let fade = to_number(s, args[2], at)?
-            if count > 64 { fail Problem { at, what: "`.echo` can repeat 64 times at most" } }
-            let pats: Vec<Pat> = []
-            let level: f64 = 1.0
-            for i in 0..std.num.max(count, 1) {
-                let by = s.num(gap * i.to_f64())
-                let later = s.warp(.Late, x, by)
-                let amount = s.num(level)
-                let quiet = s.control(GAIN, amount)
-                pats.push(s.join(.Set, later, quiet))
-                level *= fade
+        "echo" => echoes(mut s, x, args[0], args[1], args[2], at)?
+        "stut" => echoes(mut s, x, args[0], args[2], args[1], at)?
+        "hush" => s.silence()
+        "pressBy" => {
+            let by = to_pat(mut s, args[0], at)?
+            s.warp(.Press, x, by)
+        }
+        "press" => {
+            let half = s.num(0.5)
+            s.warp(.Press, x, half)
+        }
+        "brak" => {
+            let quiet = s.silence()
+            let first = s.seq([x, quiet])
+            let quarter = s.num(0.25)
+            let broken = s.warp(.Late, first, quarter)
+            s.switch_every(2, 1, broken, x)
+        }
+        "swing" => {
+            let third = s.num(1.0 / 3.0)
+            let n = to_number(s, args[0], at)?
+            swing(mut s, x, third, n, at)?
+        }
+        "swingBy" => {
+            let amount = to_pat(mut s, args[0], at)?
+            let n = to_number(s, args[1], at)?
+            swing(mut s, x, amount, n, at)?
+        }
+        "cpm" => {
+            let by = to_number(s, args[0], at)? / 60.0 / s.cps
+            s.fast(x, by)
+        }
+        "fastGap" | "fastgap" => {
+            let by = to_number(s, args[0], at)?
+            if by <= 1.0 { s.fast(x, by) } else { s.compress(x, Time {}, Time.from_f64(1.0 / by)) }
+        }
+        "zoom" | "compress" | "ribbon" | "rib" => {
+            let a = Time.from_f64(to_number(s, args[0], at)?)
+            let b = Time.from_f64(to_number(s, args[1], at)?)
+            match name {
+                "zoom" => s.zoom(x, a, b)
+                "compress" => s.compress(x, a, b)
+                _ => s.ribbon(x, a, b)
             }
-            s.stack(pats)
+        }
+        "inside" | "outside" => {
+            let by = to_number(s, args[0], at)?
+            inside(mut r, mut s, x, if name == "inside" { by } else { 1.0 / by }, args[1], at)?
+        }
+        "when" => {
+            let gate = to_pat(mut s, args[0], at)?
+            let changed = apply(mut r, mut s, args[1], x, at)?
+            s.pick(.Through, false, gate, [x, changed])
+        }
+        "reset" | "restart" => {
+            let gate = to_pat(mut s, args[0], at)?
+            let quiet = s.silence()
+            s.pick(if name == "reset" { .Reset } else { .Restart }, false, gate, [quiet, x])
+        }
+        "arp" => {
+            let index = to_pat(mut s, args[0], at)?
+            s.arp(x, index)
+        }
+        "pickF" | "pickmodF" => {
+            let .List(functions) = args[1] else { fail Problem { at, what: "this needs a list of functions" } }
+            let index = to_pat(mut s, args[0], at)?
+            let pats: Vec<Pat> = []
+            for f in functions { pats.push(apply(mut r, mut s, f, x, at)?) }
+            s.pick(.Through, name == "pickmodF", index, pats)
+        }
+        "pick" | "pickmod" | "pickRestart" | "pickmodRestart" | "pickReset" | "pickmodReset" | "inhabit" | "pickSqueeze"
+            | "inhabitmod" | "pickmodSqueeze" => {
+            let pats = choices(mut s, args[0], at)?
+            let how: Pick = if name.ends_with("Restart") {
+                .Restart
+            } else if name.ends_with("Reset") {
+                .Reset
+            } else if name.starts_with("inhabit") || name.ends_with("Squeeze") {
+                .Squeeze
+            } else {
+                .Through
+            }
+            s.pick(how, name.contains("mod"), x, pats)
+        }
+        "someCycles" | "someCyclesBy" => {
+            let by = name == "someCyclesBy"
+            let amount = if by { to_pat(mut s, args[0], at)? } else { s.num(0.5) }
+            let one = s.num(1.0)
+            let (kept, dropped) = s.split_at_random(one, amount)
+            let changed = apply(mut r, mut s, args[args.len() - 1], x, at)?
+            let a = s.mask(x, kept)
+            let b = s.mask(changed, dropped)
+            s.stack([a, b])
         }
         "sometimesBy" => {
             let amount = to_pat(mut s, args[0], at)?
             sometimes(mut r, mut s, x, amount, args[1], at)?
         }
         _ => {
-            // `sometimes`, `often` and `rarely`.
+            // `sometimes`, `often`, `rarely` and the rest.
             let amount = s.num(match name {
                 "often" => 0.75
                 "rarely" => 0.25
+                "almostNever" => 0.1
+                "almostAlways" => 0.9
+                "never" => 0.0
+                "always" => 1.0
                 _ => 0.5
             })
             sometimes(mut r, mut s, x, amount, args[0], at)?
