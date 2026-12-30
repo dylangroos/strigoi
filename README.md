@@ -13,8 +13,9 @@ The patterns follow [Strudel](https://strudel.cc) and [TidalCycles](https://tida
 
 ## Play
 
-You need two things:
+You need a Mac with Apple Silicon and macOS 15 or newer, or Linux. strigoi is not tested on Windows. Then install three things:
 
+- **A C toolchain**, which Blood builds with. On a Mac, run `xcode-select --install`. On Linux, install Clang 16 or newer.
 - **Blood 0.0.26.** Its [installer](https://github.com/anomalyco/blood#get-started) does not add `blood` to your `PATH`, so run the second line too, and put it in your shell profile to keep it:
 
   ```sh
