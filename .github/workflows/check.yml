@@ -1,0 +1,51 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.26
+  BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  blood.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          rm blood.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build -o strigoi
+
+      - name: The version is the same everywhere
+        run: |
+          version=$(./strigoi --version | cut -d' ' -f2)
+          grep -q "version: \"$version\"" package.blood
+          grep -q "version: \"$version\"" cli/package.blood
+          grep -q "strigoi@v$version" README.md
+          grep -q "^## $version" CHANGELOG.md
+
+      - name: Render every song
+        run: |
+          for song in songs/*.strigoi; do
+            ./strigoi render "$song" out.wav --cycles 4 2> warnings.txt
+            test ! -s warnings.txt
+          done

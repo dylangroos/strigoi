@@ -7,31 +7,40 @@ priv const CHUNK: u64 = 960
 /// Chunks between looks at the file.
 priv const LOOK_EVERY: u64 = 5
 
-/// No program that can play sound was found.
-@derive(Copy)
-priv struct NoPlayer {}
+/// A player that stops sooner than this never worked, so the next one gets a turn.
+priv const TRIAL_NS: u64 = 2_000_000_000
+
+/// Nothing here can play sound. `tried` names the players that are installed and did not work.
+priv struct NoPlayer { tried: str }
+
+/// A player that worked and then stopped.
+priv struct PlayerStopped { name: str }
 
 /// A command that plays samples from its standard input, and whether it wants a WAV header first.
-priv struct Player { command: std.sys.Command, header: bool }
+priv struct Player { command: std.sys.Command, name: str, header: bool }
 
-priv fn find_player() -> Player needs { std.sys.Env, std.sys.Fs } fails { NoPlayer } {
+priv fn player(name: str, args: Vec<str>, header: bool) -> Player {
+    let command = std.sys.command(name)
+    command.args = args.clone()
+    command.stdout = .Null
+    command.stderr = .Null
+    Player { command, name: name.clone(), header }
+}
+
+/// The players on this computer, best first.
+priv fn find_players() -> Vec<Player> needs { std.sys.Env, std.sys.Fs } {
     let rate = "${strigoi.RATE}"
-    let options: Vec<(str, Vec<str>, bool)> = [
-        ("pw-cat", ["-p", "--raw", "--format", "s16", "--rate", rate.clone(), "--channels", "2", "-"], false),
-        ("aplay", ["-q", "-t", "raw", "-f", "S16_LE", "-r", rate.clone(), "-c", "2", "-"], false),
-        ("play", ["-q", "-t", "raw", "-e", "signed", "-b", "16", "-r", rate.clone(), "-c", "2", "-"], false),
-        ("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet", "-fflags", "nobuffer", "-probesize", "32", "-f", "wav", "-i", "-"], true),
+    let options = [
+        player("pw-cat", ["-p", "--raw", "--format", "s16", "--rate", rate.clone(), "--channels", "2", "-"], false),
+        player("aplay", ["-q", "-t", "raw", "-f", "S16_LE", "-r", rate.clone(), "-c", "2", "-"], false),
+        player("play", ["-q", "-t", "raw", "-e", "signed", "-b", "16", "-r", rate.clone(), "-c", "2", "-"], false),
+        player("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet", "-fflags", "nobuffer", "-probesize", "32", "-f", "wav", "-i", "-"], true),
     ]
+    let found: Vec<Player> = []
     for option in options {
-        if std.sys.which(option.0, .BinaryOnly) is .Some(_) {
-            let command = std.sys.command(option.0)
-            command.args = option.1.clone()
-            command.stdout = .Null
-            command.stderr = .Null
-            return Player { command, header: option.2 }
-        }
+        if std.sys.which(option.name, .BinaryOnly) is .Some(_) { found.push(option.clone()) }
     }
-    fail NoPlayer {}
+    found
 }
 
 /// Where the bytes `from..to` of `old` are in `new`, or `.None` if the edit touched them.
@@ -65,6 +74,8 @@ priv struct View {
     playing: str = ""
     path: str
     note: str = ""
+    /// `src` has a mistake, so `note` is about it and not about the version that plays.
+    broken: bool = false
 }
 
 /// The song text with the sounding steps lit, and one status line under it.
@@ -94,30 +105,71 @@ priv fn draw(e: strigoi.Engine, view: View, heard: u64) -> str {
         } else if view.src.is_char_boundary(i) {
             let end = i + 1
             while end < view.src.len() && !view.src.is_char_boundary(end) { end += 1 }
-            // Control bytes in the file must not reach the terminal.
-            if view.src.byte(i) >= 32 && view.src.byte(i) != 127 { out.push(view.src[i..end]) }
+            out.push(if view.src.byte(i) == '\t' { "    " } else { plain(view.src[i..end]) })
         }
     }
     let cycle = (e.cycle() * 100.0).to_u64()
     let hundredths = cycle % 100
     let zero = if hundredths < 10 { "0" } else { "" }
-    out.push("\x1b[0m\x1b[K\x1b[${row + 1};1H\x1b[J\x1b[2m${view.path}  cycle ${cycle / 100}.$zero$hundredths  ${view.note}\x1b[0m\x1b[?7h")
+    let rows = wrapped(view.note, NOTE_WIDTH)
+    // Past the bottom of the window the cursor stops on its last row, so a long song still leaves
+    // room for the whole message.
+    out.push("\x1b[0m\x1b[K\x1b[${row + 1 + rows.len()};1H")
+    if rows.len() > 0 { out.push("\x1b[${rows.len()}A") }
+    out.push("\x1b[J\x1b[2m${plain(view.path)}  cycle ${cycle / 100}.$zero$hundredths")
+    for text in rows { out.push("\r\x1b[B\x1b[K$text") }
+    out.push("\x1b[0m\x1b[?7h")
     out
 }
 
+/// Columns a message under the song may use.
+priv const NOTE_WIDTH: u64 = 72
+
+/// `text` in rows of at most `width` bytes, broken at spaces where it can be.
+priv fn wrapped(text: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    for word in plain(text).split(" ") {
+        if row != "" && row.len() + 1 + word.len() > width { rows.push(std.mem.take(mut row)) }
+        if row != "" { row.push(" ") }
+        row.push(word)
+    }
+    if row != "" { rows.push(row) }
+    rows
+}
+
+test "a long message is broken into rows" {
+    assert wrapped("one two three", 7) == ["one two", "three"]
+    assert wrapped("", 7) == []
+    assert wrapped("abcdefghij k", 4) == ["abcdefghij", "k"]
+}
+
 /// Plays `path` until the player stops or the program is interrupted.
-priv fn live(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, NoPlayer } {
-    let view = View { src: std.sys.Fs.read_text(path)?, path: path.clone() }
-    let player = find_player()?
+priv fn live(path: str, players: [Player]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, NoPlayer, PlayerStopped } {
+    let tried: Vec<str> = []
+    let src = std.sys.Fs.read_text(path)?
+    for player in players {
+        let began = std.sys.Clock.now()
+        play(path, src, player)?
+        if std.sys.Clock.now() - began >= TRIAL_NS { fail PlayerStopped { name: player.name.clone() } }
+        tried.push(player.name.clone())
+    }
+    fail NoPlayer { tried: std.text.join(tried, ", ") }
+}
+
+/// Plays `path` with one player, and returns once that player stops.
+priv fn play(path: str, src: str, player: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let view = View { src: src.clone(), path: path.clone() }
     let screen = std.sys.Stdio.is_tty(1)
     let e = strigoi.Engine.new(strigoi.Song.new())
     load(mut e, mut view)
     let shown = ""
     if screen { std.sys.Stdio.write_out("\x1b[2J")? }
-    let child = std.sys.spawn_stdin(player.command)?
+    let child = std.sys.spawn_stdin(player.command) catch { std.sys.IoError { .. } => return }
     defer std.sys.PipeChild.abort(move child)
-    if player.header { child.write_all(strigoi.wav_header(0xFFFF_FF00))? }
+    if player.header { child.write_all(strigoi.wav_header(0xFFFF_FF00)) catch { std.sys.IoError { .. } => return } }
     let began = std.sys.Clock.now()
     let samples: Vec<f32> = []
     let bytes = std.bytes.Bytes.new()
@@ -132,7 +184,7 @@ priv fn live(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
         bytes.clear()
         e.render(mut samples, CHUNK)
         strigoi.to_pcm16(samples, mut bytes)
-        child.write_all(bytes)?
+        child.write_all(bytes) catch { std.sys.IoError { .. } => return }
         turn += 1
         if turn % LOOK_EVERY == 0 {
             // An editor may be halfway through saving, so a failed read just waits for the next look.
@@ -142,7 +194,7 @@ priv fn live(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
                 load(mut e, mut view)
             }
         }
-        if e.trouble is .Some(what) { view.note = "problem: $what" }
+        tell(e, mut view)
         let lead = LEAD_NS / 1000 * strigoi.RATE / 1_000_000
         let heard = if e.frames > lead { e.frames - lead } else { 0 }
         e.forget_glows(heard)
@@ -157,17 +209,88 @@ priv fn live(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
     }
 }
 
+/// Shows what is wrong with the version that plays, unless the text now has a mistake of its own.
+priv fn tell(e: strigoi.Engine, mut view: View) {
+    if !view.broken && e.trouble is .Some(what) { view.note = "problem: ${plain(what)}" }
+}
+
 /// Runs the new text. A song with a mistake is reported, and the old one plays on.
 priv fn load(mut e: strigoi.Engine, mut view: View) {
     try {
-        e.swap(strigoi.eval(view.src)?)
+        e.swap(strigoi.load(view.src)?)
         view.playing = view.src.clone()
         view.note = "playing"
+        view.broken = false
     } catch {
         strigoi.Problem { at, what } => {
             let (line, column) = strigoi.line_column(view.src, at)
-            e.trouble = .None
-            view.note = "${view.path}:$line:$column: $what (still playing the last version)"
+            view.broken = true
+            let playing = if view.playing == "" { "nothing plays until this is fixed" } else { "still playing the last version" }
+            view.note = plain("${view.path}:$line:$column: $what ($playing)")
         }
+    }
+}
+
+test "only a version that played is called the last one" {
+    let e = strigoi.Engine.new(strigoi.Song.new())
+    let view = View { src: "s(", path: "a" }
+    load(mut e, mut view)
+    assert view.note.ends_with("(nothing plays until this is fixed)")
+    view.src = "s(\"bd\")"
+    load(mut e, mut view)
+    assert view.note == "playing"
+    view.src = "s("
+    load(mut e, mut view)
+    assert view.note.ends_with("(still playing the last version)")
+}
+
+/// Plays with `players` until none is left, and says how that ended.
+priv fn outcome(players: [Player]) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    try {
+        live("songs/first.strigoi", players)?
+        "it returned"
+    } catch {
+        NoPlayer { tried } => "tried $tried"
+        PlayerStopped { name } => "$name stopped"
+        std.sys.IoError { path, .. } => "could not read $path"
+        std.Malformed { .. } => "not text"
+    }
+}
+
+test "a misspelled sound does not replace the music" {
+    let e = strigoi.Engine.new(strigoi.Song.new())
+    let view = View { src: "s(\"bd*8\")", path: "a" }
+    load(mut e, mut view)
+    view.src = "s(\"bbd*8\")"
+    load(mut e, mut view)
+    assert view.playing == "s(\"bd*8\")"
+    assert view.note == "a:1:4: there is no sound called `bbd` (still playing the last version)"
+}
+
+test "an old problem does not hide a new mistake" {
+    let e = strigoi.Engine.new(strigoi.Song.new())
+    let view = View { src: "s(\"bd\")", path: "a" }
+    load(mut e, mut view)
+    e.trouble = .Some("old")
+    tell(e, mut view)
+    assert view.note == "problem: old"
+    view.src = "s("
+    load(mut e, mut view)
+    tell(e, mut view)
+    assert view.note.starts_with("a:1:3:")
+}
+
+test "tabs keep the text lined up" {
+    let e = strigoi.Engine.new(strigoi.Song.new())
+    assert draw(e, View { src: "\ts(1)", path: "a" }, 0).contains("    s(1)")
+}
+
+test "a player that fails at once gives the next one a turn" {
+    let broken = player("false", [], false)
+    // This one takes two and a half seconds of sound, and then it stops.
+    let works = player("head", ["-c", "480000"], false)
+    provide { std.sys.Host } {
+        assert outcome([broken.clone(), works]) == "head stopped"
+        assert outcome([broken.clone(), broken]) == "tried false, false"
     }
 }

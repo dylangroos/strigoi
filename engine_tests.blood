@@ -1,0 +1,117 @@
+/// What the engine sounds like, measured.
+namespace strigoi
+
+/// One second of `src` at one cycle per second, and the two seconds after it.
+priv fn sound(src: str) -> Vec<f32> fails { Problem } {
+    let made = record(eval("setcps(1)\n$src")?, 1)
+    assert made.trouble is .None
+    made.samples
+}
+
+/// The average power from second `a` to second `b`: the left side, or how far the sides differ.
+priv fn power(samples: [f32], a: f64, b: f64, difference: bool) -> f64 {
+    let sum: f64 = 0.0
+    let from = (a * 48_000.0).to_u64()
+    let to = (b * 48_000.0).to_u64()
+    for i in from..to {
+        let x = samples[2 * i].to_f64()
+        if difference { x -= samples[2 * i + 1].to_f64() }
+        sum += x * x
+    }
+    sum / (to - from).to_f64()
+}
+
+/// How much louder `x` is than `y`, in decibels.
+priv fn louder(x: f64, y: f64) -> f64 { 10.0 * std.f64.log10((x + 1.0e-12) / (y + 1.0e-12)) }
+
+/// The pitch between 0.1 s and 0.9 s, counted from the waves that rise through zero.
+priv fn hertz(samples: [f32]) -> f64 {
+    let first: u64 = 0
+    let last: u64 = 0
+    let waves: u64 = 0
+    for i in 4_800..43_200 {
+        if samples[2 * i - 2] < 0.0 && samples[2 * i] >= 0.0 {
+            if first == 0 { first = i } else { waves += 1 }
+            last = i
+        }
+    }
+    waves.to_f64() * 48_000.0 / (last - first).to_f64()
+}
+
+/// How strong the pitch `hz` is in the first tenth of a second.
+priv fn tone(samples: [f32], hz: f64) -> f64 {
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    for i in 0..4_800 {
+        let turn = std.f64.TAU * hz * i.to_f64() / 48_000.0
+        a += samples[2 * i].to_f64() * std.f64.cos(turn)
+        b += samples[2 * i].to_f64() * std.f64.sin(turn)
+    }
+    a * a + b * b
+}
+
+test "notes have the right pitch" {
+    for wave in ["sine", "triangle", "sawtooth", "square"] {
+        assert (hertz(sound("note(\"a4\").s(\"$wave\")")?) - 440.0).abs() < 1.0
+        assert (hertz(sound("note(57).s(\"$wave\")")?) - 220.0).abs() < 1.0
+    }
+    assert (hertz(sound("note(\"a4\").s(\"sine\").speed(2)")?) - 880.0).abs() < 1.0
+}
+
+test "a held note is not cut off in a busy song" {
+    let pad = "a: note(\"c2\").s(\"sine\").sustain(1)"
+    let alone = sound(pad)?
+    // Over a hundred quiet notes that ring on, for 64 voices.
+    let busy = sound("$pad\nb: note(\"c6\").s(\"sine\").fast(128).release(2).gain(.0001)")?
+    assert louder(power(busy, 0.8, 0.95, false), power(alone, 0.8, 0.95, false)).abs() < 0.5
+}
+
+test "a voice that is taken over fades out" {
+    // Eighty equal notes, so some have to go while they are at full level.
+    let many = sound("note(\"c2\").s(\"sine\").sustain(1).attack(.001).fast(80).clip(80).gain(.02)")?
+    let jump: f32 = 0.0
+    for i in 38_400..47_000 { jump = std.num.max(jump, (many[2 * i] - many[2 * i - 2]).abs()) }
+    assert jump < 0.0025
+}
+
+test "a filtered supersaw stays wide" {
+    for filter in ["lpf(3000)", "hpf(200)", "bpf(1000)"] {
+        let x = sound("note(\"a2\").s(\"supersaw\").$filter")?
+        assert louder(power(x, 0.1, 0.9, true), power(x, 0.1, 0.9, false)) > -6.0
+    }
+}
+
+test "a narrow band filter is not louder than a wide one" {
+    let wide = sound("note(\"a4\").s(\"sine\").bpf(440).bpq(1)")?
+    let narrow = sound("note(\"a4\").s(\"sine\").bpf(440).bpq(20)")?
+    assert louder(power(narrow, 0.3, 0.9, false), power(wide, 0.3, 0.9, false)).abs() < 1.0
+}
+
+test "echoes keep their bass" {
+    let src = "note(\"a1\").s(\"sine\").clip(.2)"
+    let dry = sound(src)?
+    let wet = sound("$src.delay(1).delaytime(.5).delayfeedback(0)")?
+    assert louder(power(wet, 0.52, 0.65, false), power(dry, 0.02, 0.15, false)) > -6.0
+}
+
+test "a cowbell can be tuned" {
+    let low = sound("s(\"cb\")")?
+    let high = sound("s(\"cb\").note(72)")?
+    assert tone(low, 540.0) > 10.0 * tone(high, 540.0)
+    assert tone(high, 1080.0) > 10.0 * tone(low, 1080.0)
+}
+
+test "a recording lasts until the sound has died away" {
+    let rings = sound("s(\"cr\").room(1).size(8)")?
+    assert rings.len() > 4 * 48_000 * 2
+    assert power(rings, 3.0, 3.2, false) > 0.0
+}
+
+test "WAV files have the right header" {
+    let bytes = to_wav([0.0, 1.0, -1.0, 0.0]).into_vec()
+    assert bytes == [
+        82, 73, 70, 70, 44, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 2, 0,
+        128, 187, 0, 0, 0, 238, 2, 0, 4, 0, 16, 0, 100, 97, 116, 97, 8, 0, 0, 0,
+        0, 0, 255, 127, 1, 128, 0, 0,
+    ]
+}

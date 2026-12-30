@@ -94,7 +94,7 @@ test "mistakes point at the right byte" {
 }
 
 test "impossible amounts are quiet and do not trap" {
-    for src in ["\"a(-9999999999999999999,8)\"", "\"a*0 b/0\"", "\"a\".fast(1/0)", "\"a\".late(99999999999999999999)"] {
+    for src in ["\"a(-9999999999999999999,8)\"", "\"a*0 b/0\"", "\"a\".late(99999999999999999999)"] {
         let _ = heard(src, 2)?
     }
     let song = eval("s(\"bd*999999999\")")?
@@ -190,9 +190,123 @@ test "vibrato and FM keep a note at full level" {
     }
 }
 
-test "very deep songs are refused and do not overflow" {
+test "a chain of calls that is too long to play is refused" {
     let src = "s(\"bd\")"
-    for _ in 0..2_400 { src = "$src.fast(1.5)" }
+    for _ in 0..80 { src = "$src.early(.25)" }
     let song = eval(src)?
-    assert song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense
+    assert !song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense
+    for _ in 0..20 { src = "$src.early(.25)" }
+    assert problem(src).what == "this chain of calls is too long"
+}
+
+test "songs that grow without end are refused" {
+    let lists = "let a = [1, 1]"
+    let calls = "let f0 = x => x.fast(2)"
+    for i in 0..20 {
+        lists.push("\nlet a = [a, a]")
+        calls.push("\nlet f${i + 1} = x => stack(f$i(x), f$i(x))")
+    }
+    assert problem(lists).what == "this list is too long"
+    assert problem("$calls\nf20(s(\"bd\"))").what == "this song takes too much work to read"
+}
+
+test "a colon sets the controls that belong together" {
+    assert played(r#"s("bd").room(".5:4")"#)? == played(r#"s("bd").room(.5).size(4)"#)?
+    assert played(r#"s("bd").lpf("800:10")"#)? == played(r#"s("bd").lpf(800).lpq(10)"#)?
+    assert played(r#"s("bd").delay(".5:.125:.8")"#)? == played(r#"s("bd").delay(.5).delaytime(.125).delayfeedback(.8)"#)?
+    assert played(r#"s("bd").fm("4:2")"#)? == played(r#"s("bd").fm(4).fmh(2)"#)?
+    assert played(r#"s("bd").vib("4:.2")"#)? == played(r#"s("bd").vib(4).vibmod(.2)"#)?
+    assert played(r#"s('bd:3')"#)? == played(r#"s("bd:3")"#)?
+}
+
+test "a colon takes its number from a pattern" {
+    assert played(r#"s("cp*2 hh:<0 1>")"#)? == played(r#"s("<[cp*2 hh:0] [cp*2 hh:1]>")"#)?
+    assert played(r#"s("<hh bd>:1")"#)? == played(r#"s("<hh:1 bd:1>")"#)?
+    assert played(r#"s("hh:<0>:.5")"#)? == played(r#"s("hh:0:.5")"#)?
+}
+
+test "note names can be added to" {
+    assert played(r#"note("c3 e3".add("<0 7>"))"#)? == played(r#"note("<[48 52] [55 59]>")"#)?
+}
+
+test "scales take steps, notes and fractions" {
+    assert played(r#"n("0.2 1 -0.3").scale("C4:minor")"#)? == played(r#"note("62 62 60")"#)?
+    assert played(r#"note("0 2 4").scale("C4:minor")"#)? == played(r#"note("60 63 67")"#)?
+    assert played(r#"note("c4 e4 b4").scale("C4:minor")"#)? == played(r#"note("60 65 72")"#)?
+}
+
+/// What a query of the first cycle complains about.
+priv fn complaint(src: str) -> str fails { Problem } {
+    let song = eval(src)?
+    song.complaint(song.query(Span { begin: Time.int(0), end: Time.int(1) })) ?? ""
+}
+
+test "values that cannot be played are reported" {
+    assert complaint(r#"s("0 bd")"#)? == "there is no sound called `0.0`"
+    assert complaint(r#"note("h9")"#)? == "`h9` is not a note or a number"
+    assert complaint(r#"n("0").scale("C:odd")"#)? == "`C:odd` is not a scale, like `C:minor`"
+    assert complaint(r#"s("bd hh:2").lpf("800:10")"#)? == ""
+}
+
+test "amounts that would play nothing are refused" {
+    assert problem("s(\"bd\").fast(0)") == Problem { at: 8, what: "`.fast` needs a number above zero" }
+    for call in ["slow(-2)", "ply(1025)", "segment(0)", "iter(0)", "linger(2)", "pressBy(1)", "zoom(.8, .2)",
+        "compress(.5, 1.5)", "ribbon(0, 0)", "euclid(3, 0)", "fastGap(0)", "cpm(0)", "repeatCycles(0)"] {
+        assert problem("s(\"bd\").$call").what.contains("needs")
+    }
+    // A pattern may turn itself off now and then.
+    assert played("s(\"bd\").fast(\"<1 0>\")")? == "0-1 s=bd"
+}
+
+test "Strudel's display calls are stepped over" {
+    assert played(r#"s("bd")._pianoroll({labels: 1, fold: [1, 2]}).color("red").gain(.5)"#)? == played(r#"s("bd").gain(.5)"#)?
+    assert problem("s(\"bd\").log(").what == "this call has no closing `)`"
+}
+
+test "common first mistakes are named" {
+    assert problem("s(\u{201c}bd\u{201d})").what == "use straight quotes, like \"bd\", and not curly ones"
+    assert problem("samples(\"github:a/b\")").what == "sample packs are not supported yet; see the built-in sounds"
+}
+
+/// Where and what `load` refuses.
+priv fn refused(src: str) -> str {
+    try {
+        let _ = load(src)?
+        ""
+    } catch { Problem { at, what } => "$at $what" }
+}
+
+test "a song with a word that does not exist is not loaded" {
+    assert refused(r#"s("bd zz")"#) == "6 there is no sound called `zz`"
+    assert refused(r#"s("bd <hh zz:2>*2")"#) == "10 there is no sound called `zz`"
+    assert refused(r#"s("zz:<0 1>")"#) == "3 there is no sound called `zz`"
+    assert refused(r#"note("c3 h9")"#) == "9 `h9` is not a note or a number"
+    assert refused(r#"note("c3 h9".add(7))"#) == "9 `h9` is not a note or a number"
+    assert refused(r#"s("bd").lpf("800 x")"#) == "17 `x` is not a note or a number"
+    assert refused(r#"n("0").scale("<C:minor C:odd>")"#) == "23 `C:odd` is not a scale, like `C:minor`"
+    assert refused(r#"s("bd*999999")"#) == "0 this song has too many events at once"
+}
+
+test "a song that can be played is loaded" {
+    for src in [
+        r#"s("bd ~ hh:3:.5 [cp,oh]").struct("t f t t").mask("true false")"#
+        r#"s("bd".hurry(2))"#
+        r#""bd hh".s().lpf("800:10").room(".5:4")"#
+        r#"note("c3 e3".add("<0 c1>")).transpose(12).s("saw")"#
+        r#"note("c4 e4".scale("C:<major minor>"))"#
+        r#""<0 1>".pick([s("bd"), n("0 .. 3").scale("D:minor:pentatonic")])"#
+        "_a: s(\"casio\")\nb: s(\"bd\")"
+        r#"n(irand(8).segment(4)).scale("C:minor").jux(rev).when("<true false>", x => x.fast(2))"#
+    ] { assert "$src ${refused(src)}" == "$src " }
+}
+
+test "odd slots and tempos do not trap" {
+    let c = Controls {}
+    c.put(64, 1.0)
+    c.unset(64)
+    assert c.value_or(64, 2.0) == 2.0
+    let song = eval("s(\"bd\")")?
+    song.cps = 0.0
+    // One cycle at the usual tempo, and two seconds to ring out.
+    assert record(move song, 1).samples.len() == 4 * 48_000 * 2
 }

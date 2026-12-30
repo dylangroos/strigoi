@@ -44,9 +44,13 @@ priv struct Reader {
     at: u64 = 0
     env: Vec<Binding> = []
     depth: u64 = 0
+    work: u64 = 0
 }
 
 priv const MAX_CALLS: u64 = 60
+/// Most values a song may work out, and most items in one list with the lists inside it.
+priv const MAX_WORK: u64 = 100_000
+priv const MAX_ITEMS: u64 = 2_000
 
 /// Runs a song text.
 pub fn eval(src: str) -> Song fails { Problem } {
@@ -88,6 +92,7 @@ pub fn eval(src: str) -> Song fails { Problem } {
     }
     s.root = if labelled { s.stack(parts) } else { last ?? s.silence() }
     if s.is_full() { fail Problem { at: 0, what: "this song makes too many patterns" } }
+    if is_too_deep(s, s.root) { fail Problem { at: 0, what: "this song has too many patterns inside each other" } }
     s
 }
 
@@ -140,6 +145,10 @@ priv fn tokenize(src: str) -> Vec<Token> fails { Problem } {
             continue
         }
         let from = i
+        // Word processors and chat apps swap straight quotes for these.
+        for curly in ["“", "”", "„", "‘", "’"] {
+            if src[i..].starts_with(curly) { fail Problem { at: i, what: "use straight quotes, like \"bd\", and not curly ones" } }
+        }
         if c == '"' || c == '\'' || c == '`' {
             i += 1
             while i < n && src.byte(i) != c {
@@ -206,6 +215,9 @@ priv fn Reader.expect_name(mut r: Reader) -> str fails { Problem } {
 
 priv fn expression(mut r: Reader, mut s: Song) -> Val fails { Problem } {
     if r.depth >= MAX_CALLS { fail Problem { at: r.here(), what: "this is nested too deeply" } }
+    r.work += 1
+    if r.work > MAX_WORK { fail Problem { at: r.here(), what: "this song takes too much work to read" } }
+    if s.is_full() { fail Problem { at: r.here(), what: "this song makes too many patterns" } }
     r.depth += 1
     let left = product(mut r, mut s)?
     loop {
@@ -264,17 +276,58 @@ priv fn postfix(mut r: Reader, mut s: Song) -> Val fails { Problem } {
         let at = r.here()
         let name = r.expect_name()?
         r.expect('(')?
+        if is_display(name) {
+            r.skip_arguments(at)?
+            continue
+        }
         let args = arguments(mut r, mut s, ')')?
         val = method(mut r, mut s, move val, name, args, at)?
+        if val is .Pattern(pat) && is_too_deep(s, pat) {
+            fail Problem { at, what: "this chain of calls is too long" }
+        }
     }
     val
 }
 
+/// Display and routing calls from Strudel, which change nothing here.
+priv fn is_display(name: str) -> bool {
+    name is "scope" | "_scope" | "pianoroll" | "_pianoroll" | "punchcard" | "_punchcard" | "spiral" | "_spiral"
+        | "pitchwheel" | "_pitchwheel" | "color" | "log" | "bank" | "analyze"
+}
+
+/// Steps over `...)` without reading it, since display options can be any JavaScript.
+priv fn Reader.skip_arguments(mut r: Reader, at: u64) fails { Problem } {
+    let depth: u64 = 1
+    while depth > 0 {
+        let t = r.tokens[r.at]
+        if t.mark == .End { fail Problem { at, what: "this call has no closing `)`" } }
+        if t.symbol is '(' | '[' | '{' && t.mark == .Symbol { depth += 1 }
+        if t.symbol is ')' | ']' | '}' && t.mark == .Symbol { depth -= 1 }
+        r.at += 1
+    }
+}
+
+/// How many values `val` holds, lists inside lists included.
+priv fn Val.count(val: Val) -> u64 {
+    let total: u64 = 1
+    match val {
+        .List(items) => { for x in items { total += x.count() } }
+        .Partial { args, .. } => { for x in args { total += x.count() } }
+        _ => ()
+    }
+    total
+}
+
 priv fn arguments(mut r: Reader, mut s: Song, close: u8) -> Vec<Val> fails { Problem } {
     let args: Vec<Val> = []
+    let items: u64 = 0
     loop {
         if r.take(close) { break }
-        args.push(expression(mut r, mut s)?)
+        let from = r.here()
+        let val = expression(mut r, mut s)?
+        items += val.count()
+        if items > MAX_ITEMS { fail Problem { at: from, what: "this list is too long" } }
+        args.push(move val)
         if !r.take(',') {
             r.expect(close)?
             break
@@ -332,6 +385,10 @@ priv fn primary(mut r: Reader, mut s: Song) -> Val fails { Problem } {
                 return .Lambda { param: name, body }
             }
             if r.take('(') {
+                // Its argument is an address, which is not a pattern.
+                if name == "samples" {
+                    fail Problem { at: from, what: "sample packs are not supported yet; see the built-in sounds" }
+                }
                 let args = arguments(mut r, mut s, ')')?
                 return call(mut r, mut s, name, args, from)?
             }
@@ -513,7 +570,6 @@ priv fn call(mut r: Reader, mut s: Song, name: str, move args: Vec<Val>, at: u64
             let scaled = s.join(.Mul, noise, top)
             return .Pattern(s.floor(scaled))
         }
-        "samples" => fail Problem { at, what: "sample packs are not supported yet; see the built-in sounds" }
         _ => ()
     }
     if control_slot(name) is .Some(slot) {
@@ -622,8 +678,7 @@ priv fn swing(mut s: Song, x: Pat, amount: Pat, n: f64, at: u64) -> Pat fails { 
         s.num(by / (2.0 * n))
     } else {
         let slices = s.num(2.0 * n)
-        let per_slice = s.fast(amount, n)
-        s.join(.Div, per_slice, slices)
+        s.join(.Div, amount, slices)
     }
     let straight = s.mask(x, first_gate)
     let offbeat = s.mask(x, second_gate)
@@ -694,6 +749,20 @@ priv fn sometimes(mut r: Reader, mut s: Song, x: Pat, amount: Pat, f: Val, at: u
     s.stack([kept, changed])
 }
 
+/// What `op` needs, when it would play nothing with the amount `x`.
+priv fn warp_needs(op: Warp, x: f64) -> Option<str> {
+    let (fits, what) = match op {
+        .Fast | .Slow => (Time.from_f64(x).num > 0, "a number above zero")
+        .Ply => (x >= 1.0 && x < 1025.0, "a number from 1 to 1024")
+        .Segment => (x >= 1.0 && x < 4097.0, "a number from 1 to 4096")
+        .Iter | .IterBack | .RepeatCycles => (x >= 1.0, "a number of at least 1")
+        .Linger => (Time.from_f64(x).num != 0 && x.abs() <= 1.0, "a part of a cycle, like .25")
+        .Press => (x >= 0.0 && x < 1.0, "a number from 0 up to 1")
+        _ => (true, "")
+    }
+    if fits { .None } else { .Some(what) }
+}
+
 priv fn method(
     mut r: Reader,
     mut s: Song,
@@ -710,9 +779,6 @@ priv fn method(
         let control = s.control(slot, arg)
         return .Pattern(s.join(.Set, x, control))
     }
-    // Display and routing calls from Strudel change nothing here.
-    if name is "scope" | "_scope" | "pianoroll" | "_pianoroll" | "punchcard" | "_punchcard" | "color"
-        | "log" | "bank" | "analyze" { return .Pattern(x) }
     if name is "layer" | "superimpose" {
         let pats: Vec<Pat> = []
         if name == "superimpose" { pats.push(x) }
@@ -744,6 +810,9 @@ priv fn method(
     }
     if warp is .Some(op) {
         let amount = to_pat(mut s, args[0], at)?
+        if s.constant(amount) is .Some(by) && warp_needs(op, by) is .Some(what) {
+            fail Problem { at, what: "`.$name` needs $what" }
+        }
         return .Pattern(s.warp(op, x, amount))
     }
     let join: Option<Join> = match name {
@@ -794,6 +863,9 @@ priv fn method(
         "euclid" | "euclidRot" => {
             let pulses = to_pat(mut s, args[0], at)?
             let steps = to_pat(mut s, args[1], at)?
+            if s.constant(steps) is .Some(n) && !(n >= 1.0 && n < 1025.0) {
+                fail Problem { at, what: "`.$name` needs 1 to 1024 steps" }
+            }
             let turn = if args.len() == 3 { to_pat(mut s, args[2], at)? } else { s.num(0.0) }
             s.euclid(x, pulses, steps, turn)
         }
@@ -837,6 +909,9 @@ priv fn method(
         "hush" => s.silence()
         "pressBy" => {
             let by = to_pat(mut s, args[0], at)?
+            if s.constant(by) is .Some(part) && warp_needs(.Press, part) is .Some(what) {
+                fail Problem { at, what: "`.pressBy` needs $what" }
+            }
             s.warp(.Press, x, by)
         }
         "press" => {
@@ -862,15 +937,29 @@ priv fn method(
         }
         "cpm" => {
             let by = to_number(s, args[0], at)? / 60.0 / s.cps
+            if !(by > 0.0) { fail Problem { at, what: "`.cpm` needs a number above zero" } }
             s.fast(x, by)
         }
         "fastGap" | "fastgap" => {
             let by = to_number(s, args[0], at)?
+            if !(by > 0.0) { fail Problem { at, what: "`.fastGap` needs a number above zero" } }
             if by <= 1.0 { s.fast(x, by) } else { s.compress(x, Time {}, Time.from_f64(1.0 / by)) }
         }
         "zoom" | "compress" | "ribbon" | "rib" => {
             let a = Time.from_f64(to_number(s, args[0], at)?)
             let b = Time.from_f64(to_number(s, args[1], at)?)
+            let fits = match name {
+                "zoom" => a.lt(b)
+                "compress" => a.num >= 0 && a.lt(b) && b.le(Time.int(1))
+                _ => b.num > 0
+            }
+            if !fits {
+                fail Problem { at, what: if name is "zoom" | "compress" {
+                    "`.$name` needs a start and a later end, like `(.25, .75)`"
+                } else {
+                    "`.$name` needs a number of cycles above zero"
+                } }
+            }
             match name {
                 "zoom" => s.zoom(x, a, b)
                 "compress" => s.compress(x, a, b)
