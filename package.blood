@@ -1,7 +1,7 @@
 /// Live-coded music patterns: a mini-notation, a small song language and a synth engine.
 Package {
     name: "strigoi"
-    version: "0.2.2"
+    version: "0.3.0"
     entry: "strigoi_cli.main" // `blood run` starts the player
     caps: []
     deps: [Dep { name: "audio", source: .Blood }]

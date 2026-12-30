@@ -157,8 +157,12 @@ priv fn find_clip(c: Clips, path: str) -> Option<u64> {
 
 pub fn Clips.has(c: Clips, path: str) -> bool { path != "" && find_clip(c, path) is .Some(_) }
 
-/// Forgets the sound with this path, so that it is read again.
-pub fn Clips.drop(mut c: Clips, path: str) { if path != "" && find_clip(c, path) is .Some(i) { drop_clip(mut c, i) } }
+/// Takes the path off a sound, so that it is read again. Notes and a song that still use it keep it until
+/// `forget_clips`.
+pub fn Clips.drop(mut c: Clips, path: str) {
+    // Not empty, because that would mark the place as free.
+    if path != "" && find_clip(c, path) is .Some(i) { c.paths[i] = "\n" }
+}
 
 /// The same paths without their sounds, to ask `has` of.
 pub fn Clips.names(c: Clips) -> Clips {

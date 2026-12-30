@@ -74,6 +74,7 @@ priv struct View {
     playing: str = ""
     path: str
     place: Place = Place {}
+    shelf: Shelf = Shelf {}
     note: str = ""
     /// `src` has a mistake, so `note` is about it and not about the version that plays.
     broken: bool = false
@@ -175,6 +176,9 @@ priv fn play(path: str, src: str, player: Player, place: Place) needs { std.sys.
     let samples: Vec<f32> = []
     let bytes = std.bytes.Bytes.new()
     let turn: u64 = 0
+    // Chunks between looks for missing files, and the chunk for the next one.
+    let pause: u64 = 50
+    let retry: u64 = 50
     loop {
         let made = e.frames * 1_000_000 / strigoi.RATE * 1000
         if made > std.sys.Clock.now() - began + LEAD_NS {
@@ -190,9 +194,11 @@ priv fn play(path: str, src: str, player: Player, place: Place) needs { std.sys.
         if turn % LOOK_EVERY == 0 {
             // An editor may be halfway through saving, so a failed read just waits for the next look.
             let now = std.sys.Fs.read_text(path) ?? view.src.clone()
-            // A file the song was waiting for may have arrived.
-            let again = view.broken && turn % (10 * LOOK_EVERY) == 0 && view.note.contains(NO_FILE)
+            // Files the song waits for are looked for after a second, and then less and less often.
+            let again = turn >= retry && view.broken && may_arrive(view.note)
             if now != view.src || again {
+                pause = if now != view.src { 50 } else { std.num.min(pause * 2, 1600) }
+                retry = turn + pause
                 view.src = now
                 load(mut e, mut view)
             }
@@ -220,7 +226,10 @@ priv fn tell(e: strigoi.Engine, mut view: View) {
 /// Runs the new text. A song with a mistake is reported, and the old one plays on.
 priv fn load(mut e: strigoi.Engine, mut view: View) needs { std.sys.Fs } {
     try {
-        e.swap(open(view.src, view.place, mut e.clips)?)
+        drop_changed(view.shelf, view.place, mut e.clips)
+        let song = open(view.src, view.place, mut e.clips)?
+        note_files(mut view.shelf, view.place, song)
+        e.swap(move song)
         e.forget_clips()
         view.playing = view.src.clone()
         view.note = "playing"

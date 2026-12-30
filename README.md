@@ -26,7 +26,7 @@ Now change `songs/first.strigoi` and save.
 ## Use it from Blood
 
 ```sh
-blood pkg add github:dylangroos/strigoi@v0.2.2
+blood pkg add github:dylangroos/strigoi@v0.3.0
 ```
 
 See the [library docs](https://strigoi.grove.wtf/docs/library) for a complete example.

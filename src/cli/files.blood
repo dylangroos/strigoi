@@ -46,12 +46,44 @@ priv fn open(src: str, place: Place, mut clips: strigoi.Clips) -> strigoi.Song n
     song
 }
 
+/// What is at `path`, or at the end of the links there.
+priv fn target(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let about = std.sys.Fs.stat(path)?
+    if about.kind == .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } else { about }
+}
+
+/// The files read so far, and when each was last changed.
+priv struct Shelf {
+    paths: Vec<str> = []
+    times: Vec<std.time.Timestamp> = []
+}
+
+/// Drops the clips whose files have changed since the last time, so that they are read again.
+priv fn drop_changed(shelf: Shelf, place: Place, mut clips: strigoi.Clips) needs { std.sys.Fs } {
+    for i in 0..shelf.paths.len() {
+        let path = shelf.paths[i].clone()
+        let about = target(place.full(path)) catch { std.sys.IoError { .. } => continue }
+        if about.modified != shelf.times[i] { clips.drop(path) }
+    }
+}
+
+/// Notes the files that `song` plays.
+priv fn note_files(mut shelf: Shelf, place: Place, song: strigoi.Song) needs { std.sys.Fs } {
+    shelf.paths.clear()
+    shelf.times.clear()
+    for f in song.needed() {
+        let about = target(place.full(f.path)) catch { std.sys.IoError { .. } => continue }
+        shelf.paths.push(f.path.clone())
+        shelf.times.push(about.modified)
+    }
+}
+
 priv fn look_at(path: str, f: strigoi.SampleFile) needs { std.sys.Fs } fails { strigoi.Problem } {
     // Only the last part counts, because the path itself can start with a dot.
     if !strigoi.is_sample_file(path[folder_of(path).len()..]) {
         fail strigoi.Problem { at: f.at, what: "only WAV files can be played; `ffmpeg -i sound.mp3 sound.wav` makes one" }
     }
-    let about = std.sys.Fs.stat(path) catch {
+    let about = target(path) catch {
         std.sys.IoError { .. } => fail strigoi.Problem { at: f.at, what: "$NO_FILE `$path` that can be read" }
     }
     // Reading a device or a pipe might never end.
@@ -59,7 +91,13 @@ priv fn look_at(path: str, f: strigoi.SampleFile) needs { std.sys.Fs } fails { s
     if about.len > MAX_FILE { fail strigoi.Problem { at: f.at, what: "`${f.path}` is over 100 MB, which is too big" } }
 }
 
-/// How the message about a missing file starts. A song that waits for one is tried again.
+/// True when a song may play once a file has arrived, or has been copied to its end.
+priv fn may_arrive(note: str) -> bool {
+    note.contains(NO_FILE) || note.contains("there is no folder") || note.contains("there are no WAV files")
+        || note.contains("can't be played (") || note.contains("has no sound in it")
+}
+
+/// How the message about a missing file starts.
 priv const NO_FILE: str = "there is no file"
 
 priv fn read_clip(path: str, f: strigoi.SampleFile) -> strigoi.Clip needs { std.sys.Fs } fails { strigoi.Problem } {
@@ -94,7 +132,7 @@ priv fn look_in_folders(mut song: strigoi.Song, place: Place) needs { std.sys.Fs
             if entry.name.starts_with(".") { continue }
             let inside = "$base${entry.name}"
             // A link can lead to either, so the target decides.
-            let kind = (std.sys.Fs.stat(place.full(inside)) catch { std.sys.IoError { .. } => continue }).kind
+            let kind = (target(place.full(inside)) catch { std.sys.IoError { .. } => continue }).kind
             let name = strigoi.sample_name(entry.name)
             if kind == .File && strigoi.is_sample_file(entry.name) {
                 found.push(strigoi.SampleFile { name, path: inside, at })

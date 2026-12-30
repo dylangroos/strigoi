@@ -2,7 +2,7 @@
 namespace strigoi_cli
 
 /// Keep this the same as in both `package.blood` files.
-priv const VERSION: str = "0.2.2"
+priv const VERSION: str = "0.3.0"
 
 priv const HELP: str = """
 strigoi: live-coded music

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 **Samples**
 
@@ -8,6 +8,7 @@
 - `chop`, `striate`, `slice`, `splice`, `fit` and `loopAt` cut and stretch samples as in Strudel. `slice` and `splice` also take a list of places to cut, and a slice number past the last piece starts again at the first.
 - `begin`, `end`, `loop`, `loopBegin`, `loopEnd` and `unit` choose what part of a sample plays, and a negative `speed` plays it backwards.
 - `cut` makes sounds stop each other, samples or not, such as an open and a closed hi-hat.
+- `await` before `samples(...)` is allowed and does nothing.
 - `songs/chop.strigoi` cuts up a drum loop made with strigoi.
 
 **Library**

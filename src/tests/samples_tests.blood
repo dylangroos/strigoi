@@ -313,6 +313,25 @@ test "a busy song takes voices from the oldest quiet samples" {
     assert young >= 31
 }
 
+test "a dropped clip plays on until nothing uses it" {
+    let e = Engine.new(Song.new())
+    let src = "samples({ a: 'a.wav', b: 'b.wav' }); setcps(1)\ns(\"a\")"
+    e.clips.add("a.wav", Clip.new(48_000, Vec.filled(2 * 2 * 48_000, 1.0)))
+    e.swap(eval(src)?)
+    let out: Vec<f32> = []
+    e.render(mut out, 4_800)
+    e.clips.drop("a.wav")
+    assert !e.clips.has("a.wav")
+    e.clips.add("b.wav", Clip.new(48_000, Vec.filled(2 * 2 * 48_000, -1.0)))
+    e.forget_clips()
+    e.render(mut out, 4_800)
+    assert out[2 * 9_000] > 0.2 && (out[2 * 9_000] - out[2 * 4_000]).abs() < 0.001
+    e.clips.add("a.wav", Clip.new(48_000, Vec.filled(2 * 2 * 48_000, 0.0)))
+    e.swap(eval("samples({ a: 'a.wav' }); s(\"~ a\")")?)
+    e.render(mut out, 4_800)
+    assert out[2 * 13_000] > 0.2
+}
+
 test "waiting for samples is allowed" {
     assert wrong("await samples({ a: 'a.wav' }); s(\"a\")") == "nothing"
 }
