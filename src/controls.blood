@@ -3,14 +3,14 @@ namespace strigoi
 
 /// Every control a sound can take, in slot order. `Controls` stores one number per name; `s` stores
 /// a word id.
-pub const CONTROL_NAMES: [str; 51] = [
+pub const CONTROL_NAMES: [str; 58] = [
     "s", "n", "note", "gain", "velocity", "pan", "lpf", "lpq", "hpf", "attack", "decay", "sustain",
     "release", "room", "size", "delay", "delaytime", "delayfeedback", "distort", "crush", "clip",
     "speed", "detune", "lpenv",
     "hpq", "bpf", "bpq", "lpattack", "lpdecay", "lpsustain", "lprelease", "vib", "vibmod", "fm",
     "fmh", "fmattack", "fmdecay", "fmsustain", "penv", "pattack", "pdecay", "noise", "tremolo",
     "tremolosync", "tremolodepth", "coarse", "postgain", "orbit", "duckorbit", "duckattack",
-    "duckdepth",
+    "duckdepth", "begin", "end", "cut", "loop", "loopbegin", "loopend", "unit",
 ]
 
 pub const S: u64 = 0
@@ -64,6 +64,15 @@ pub const ORBIT: u64 = 47
 pub const DUCKORBIT: u64 = 48
 pub const DUCKATTACK: u64 = 49
 pub const DUCKDEPTH: u64 = 50
+/// Where in a sample to start and stop, from 0 to 1.
+pub const BEGIN: u64 = 51
+pub const END: u64 = 52
+pub const CUT: u64 = 53
+pub const LOOP: u64 = 54
+pub const LOOPBEGIN: u64 = 55
+pub const LOOPEND: u64 = 56
+/// What `speed` counts: 0 is times the normal speed, and 1 is whole samples per second.
+pub const UNIT: u64 = 57
 
 /// The slot for a control name or one of its short names.
 pub fn control_slot(name: str) -> Option<u64> {
@@ -103,6 +112,8 @@ pub fn control_slot(name: str) -> Option<u64> {
         "tremdepth" => "tremolodepth"
         "duck" => "duckorbit"
         "duckatt" => "duckattack"
+        "loopBegin" | "loopb" => "loopbegin"
+        "loopEnd" | "loope" => "loopend"
         _ => name
     }
     for i in 0..CONTROL_NAMES.len() {
@@ -136,7 +147,7 @@ pub fn companion(slot: u64, k: u64) -> Option<u64> {
 @derive(Copy, Eq)
 pub struct Controls {
     priv set: u64 = 0
-    priv values: [f64; 51] = [0.0; 51]
+    priv values: [f64; 58] = [0.0; 58]
     /// The note is a pitch, such as `c4`, and not a plain number that `scale` can count with.
     priv pitched: bool = false
 }

@@ -265,7 +265,7 @@ test "Strudel's display calls are stepped over" {
 
 test "common first mistakes are named" {
     assert problem("s(\u{201c}bd\u{201d})").what == "use straight quotes, like \"bd\", and not curly ones"
-    assert problem("samples(\"github:a/b\")").what == "sample packs are not supported yet; see the built-in sounds"
+    assert problem("samples(\"github:a/b\")").what == "samples can't be fetched from the web yet; download them and name their folder, like `samples('./drums')`"
 }
 
 /// Where and what `load` refuses.

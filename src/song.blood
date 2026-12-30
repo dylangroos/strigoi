@@ -336,6 +336,113 @@ priv fn arguments(mut r: Reader, mut s: Song, close: u8) -> Vec<Val> fails { Pro
     args
 }
 
+priv fn is_web(path: str) -> bool {
+    path.contains("://") || path.starts_with("github:") || path.starts_with("shabda:") || path.starts_with("bubo:")
+        || path.starts_with("local:")
+}
+
+priv const NO_WEB: str = "samples can't be fetched from the web yet; download them and name their folder, like `samples('./drums')`"
+
+/// Reads the rest of `samples(...)`.
+priv fn read_samples(mut r: Reader, mut s: Song) fails { Problem } {
+    let at = r.here()
+    if r.tokens[r.at].mark == .Quoted {
+        let path = r.quoted()?
+        if is_web(path) { fail Problem { at, what: NO_WEB } }
+        if path == "" { fail Problem { at, what: "`samples` needs the name of a folder" } }
+        let _ = r.take(',')
+        r.expect(')')?
+        s.folders.push(SampleFolder { path, at })
+        return
+    }
+    if !r.take('{') { fail Problem { at, what: "`samples` needs a folder, like './drums', or files, like { amen: 'amen.wav' }" } }
+    let found: Vec<SampleFile> = []
+    let base = ""
+    let base_at = at
+    while !r.take('}') {
+        let name_at = r.here()
+        let name = r.key()?
+        r.expect(':')?
+        if name == "_base" {
+            base_at = r.here()
+            base = r.quoted()?
+        } else {
+            if name.contains(":") || name.contains(" ") || is_number(name) {
+                fail Problem { at: name_at, what: "`$name` can't be the name of a sound" }
+            }
+            // A later sound with the same name replaces the earlier one.
+            found.retain { f => f.name != name }
+            s.files.retain { f => f.name != name }
+            if r.take('{') {
+                while !r.take('}') {
+                    let note_at = r.here()
+                    let key = r.key()?
+                    let .Some(note) = number_in(key, NOTE) else { fail Problem { at: note_at, what: "`$key` is not a note" } }
+                    r.expect(':')?
+                    r.files_of(name, .Some(note), mut found)?
+                    if !r.take(',') {
+                        r.expect('}')?
+                        break
+                    }
+                }
+            } else {
+                r.files_of(name, .None, mut found)?
+            }
+        }
+        if !r.take(',') {
+            r.expect('}')?
+            break
+        }
+    }
+    if r.take(',') && !r.is_symbol_at(r.at, ')') {
+        base_at = r.here()
+        base = r.quoted()?
+        let _ = r.take(',')
+    }
+    r.expect(')')?
+    if is_web(base) { fail Problem { at: base_at, what: NO_WEB } }
+    if base != "" && !base.ends_with("/") { base.push("/") }
+    if s.files.len() + found.len() > MAX_FILES { fail Problem { at, what: "this song names too many samples" } }
+    for f in found {
+        if is_web(f.path) { fail Problem { at: f.at, what: NO_WEB } }
+        s.files.push(SampleFile { name: f.name.clone(), path: "$base${f.path}", note: f.note, at: f.at })
+    }
+}
+
+/// One file, or a list of files.
+priv fn Reader.files_of(mut r: Reader, name: str, note: Option<f64>, mut out: Vec<SampleFile>) fails { Problem } {
+    let list = r.take('[')
+    while !(list && r.take(']')) {
+        if out.len() >= MAX_FILES { fail Problem { at: r.here(), what: "this song names too many samples" } }
+        let at = r.here()
+        let path = r.quoted()?
+        if path == "" { fail Problem { at, what: "this needs the name of a file" } }
+        out.push(SampleFile { name: name.clone(), path, note, at })
+        if !list { break }
+        if !r.take(',') {
+            r.expect(']')?
+            break
+        }
+    }
+}
+
+priv fn Reader.quoted(mut r: Reader) -> str fails { Problem } {
+    if r.tokens[r.at].mark != .Quoted {
+        fail Problem { at: r.here(), what: "expected a file or folder in quotes but found ${r.shown()}" }
+    }
+    r.at += 1
+    r.text_at(r.at - 1)
+}
+
+/// A name in `{ name: ... }`, with or without quotes.
+priv fn Reader.key(mut r: Reader) -> str fails { Problem } {
+    if r.tokens[r.at].mark is .Quoted | .Number { 
+        r.at += 1
+        return r.text_at(r.at - 1)
+    }
+    r.expect_name()?
+}
+
 /// Steps over a lambda body without running it.
 priv fn Reader.skip_body(mut r: Reader) {
     let depth: u64 = 0
@@ -384,10 +491,13 @@ priv fn primary(mut r: Reader, mut s: Song) -> Val fails { Problem } {
                 r.skip_body()
                 return .Lambda { param: name, body }
             }
+            // Songs from the web wait for their samples this way.
+            if name == "await" && r.tokens[r.at].mark == .Name { return primary(mut r, mut s)? }
             if r.take('(') {
-                // Its argument is an address, which is not a pattern.
+                // It takes names of files, which are not patterns.
                 if name == "samples" {
-                    fail Problem { at: from, what: "sample packs are not supported yet; see the built-in sounds" }
+                    read_samples(mut r, mut s)?
+                    return .Nothing
                 }
                 let args = arguments(mut r, mut s, ')')?
                 return call(mut r, mut s, name, args, from)?
@@ -506,16 +616,17 @@ priv fn apply(mut r: Reader, mut s: Song, f: Val, x: Pat, at: u64) -> Pat fails 
 /// How many arguments a method needs when it is written as a function of its pattern.
 priv fn method_size(name: str) -> Option<u64> {
     match name {
-        "rev" | "degrade" | "palindrome" | "floor" | "press" | "brak" | "hush" => .Some(0)
+        "rev" | "degrade" | "palindrome" | "floor" | "press" | "brak" | "hush" | "fit" => .Some(0)
         "fast" | "slow" | "early" | "late" | "ply" | "iter" | "segment" | "seg" | "repeatCycles" | "degradeBy" | "hurry"
             | "add" | "sub" | "mul" | "div" | "struct" | "mask" | "scale" | "transpose" | "jux"
             | "sometimes" | "often" | "rarely" | "almostNever" | "almostAlways" | "never" | "always" | "someCycles"
             | "adsr" | "iterBack" | "iterback" | "linger" | "fastGap" | "fastgap" | "pressBy" | "swing" | "cpm" | "arp"
-            | "reset" | "restart" | "pick" | "pickmod" | "pickRestart" | "pickmodRestart" | "pickReset" | "pickmodReset"
+            | "chop" | "striate" | "loopAt" | "loopat" | "reset" | "restart" | "pick" | "pickmod" | "pickRestart" | "pickmodRestart" | "pickReset" | "pickmodReset"
             | "inhabit" | "pickSqueeze" | "inhabitmod" | "pickmodSqueeze" => .Some(1)
         "range" | "every" | "firstOf" | "lastOf" | "off" | "euclid" | "sometimesBy" | "someCyclesBy" | "chunk" | "slowChunk"
             | "slowchunk" | "chunkBack" | "chunkback" | "fastChunk" | "fastchunk" | "when" | "juxBy" | "juxby" | "swingBy"
-            | "inside" | "outside" | "zoom" | "compress" | "ribbon" | "rib" | "pickF" | "pickmodF" => .Some(2)
+            | "inside" | "outside" | "zoom" | "compress" | "ribbon" | "rib" | "pickF" | "pickmodF"
+            | "slice" | "splice" => .Some(2)
         "echo" | "stut" | "euclidRot" => .Some(3)
         _ => .None
     }
@@ -723,6 +834,44 @@ priv fn jux(mut r: Reader, mut s: Song, x: Pat, width: Pat, f: Val, at: u64) -> 
     s.stack([a, b])
 }
 
+/// The pieces `index` picks. `by` is how many equal pieces there are, or a list of where they start.
+priv fn slices(mut s: Song, by: Val, index: Pat, name: str, at: u64) -> Pat fails { Problem } {
+    if by is .List(items) {
+        let places: Vec<f64> = []
+        for x in items {
+            let place = to_number(s, x, at)?
+            let last = if places.len() > 0 { places[places.len() - 1] } else { -1.0 }
+            if !(place >= 0.0 && place < 1.0 && place > last) {
+                fail Problem { at, what: "`.$name` needs places from 0 up to 1, in order, like `[0, .25, .5]`" }
+            }
+            places.push(place)
+        }
+        if places.len() == 0 { fail Problem { at, what: "`.$name` needs at least one place to cut" } }
+        return s.slices_at(index, places)
+    }
+    let count = to_pat(mut s, by, at)?
+    if s.constant(count) is .Some(n) && !(n >= 1.0 && n < 4097.0) {
+        fail Problem { at, what: "`.$name` needs 1 to 4096 pieces" }
+    }
+    s.slices(index, count)
+}
+
+/// Plays piece 1 of every sound, then piece 2 of every sound, and so on, in one cycle.
+priv fn striate(mut s: Song, x: Pat, by: Val, at: u64) -> Pat fails { Problem } {
+    let n = to_number(s, by, at)?.to_u64()
+    if n < 1 || n > 256 { fail Problem { at, what: "`.striate` needs a number from 1 to 256" } }
+    let pats: Vec<Pat> = []
+    for i in 0..n {
+        let begin = s.num(i.to_f64() / n.to_f64())
+        let end = s.num((i + 1).to_f64() / n.to_f64())
+        let from = s.control(BEGIN, begin)
+        let to = s.control(END, end)
+        let started = s.join(.Set, x, from)
+        pats.push(s.join(.Set, started, to))
+    }
+    s.seq(pats)
+}
+
 /// Quieter copies, each `gap` cycles after the one before.
 priv fn echoes(mut s: Song, x: Pat, count: Val, gap: Val, fade: Val, at: u64) -> Pat fails { Problem } {
     let n = to_number(s, count, at)?.to_u64()
@@ -752,8 +901,8 @@ priv fn sometimes(mut r: Reader, mut s: Song, x: Pat, amount: Pat, f: Val, at: u
 /// What `op` needs, when it would play nothing with the amount `x`.
 priv fn warp_needs(op: Warp, x: f64) -> Option<str> {
     let (fits, what) = match op {
-        .Fast | .Slow => (Time.from_f64(x).num > 0, "a number above zero")
-        .Ply => (x >= 1.0 && x < 1025.0, "a number from 1 to 1024")
+        .Fast | .Slow | .LoopAt => (Time.from_f64(x).num > 0, "a number above zero")
+        .Ply | .Chop => (x >= 1.0 && x < 1025.0, "a number from 1 to 1024")
         .Segment => (x >= 1.0 && x < 4097.0, "a number from 1 to 4096")
         .Iter | .IterBack | .RepeatCycles => (x >= 1.0, "a number of at least 1")
         .Linger => (Time.from_f64(x).num != 0 && x.abs() <= 1.0, "a part of a cycle, like .25")
@@ -806,6 +955,8 @@ priv fn method(
         "linger" => .Some(.Linger)
         "segment" | "seg" => .Some(.Segment)
         "repeatCycles" => .Some(.RepeatCycles)
+        "chop" => .Some(.Chop)
+        "loopAt" | "loopat" => .Some(.LoopAt)
         _ => .None
     }
     if warp is .Some(op) {
@@ -907,6 +1058,18 @@ priv fn method(
         "echo" => echoes(mut s, x, args[0], args[1], args[2], at)?
         "stut" => echoes(mut s, x, args[0], args[2], args[1], at)?
         "hush" => s.silence()
+        "fit" => {
+            let one = s.num(1.0)
+            s.warp(.Fit, x, one)
+        }
+        "striate" => striate(mut s, x, args[0], at)?
+        "slice" | "splice" => {
+            let index = to_pat(mut s, args[1], at)?
+            let pieces = slices(mut s, args[0], index, name, at)?
+            let one = s.num(1.0)
+            let sized = if name == "splice" { s.warp(.Fit, pieces, one) } else { pieces }
+            s.join(.Set, sized, x)
+        }
         "pressBy" => {
             let by = to_pat(mut s, args[0], at)?
             if s.constant(by) is .Some(part) && warp_needs(.Press, part) is .Some(what) {

@@ -37,6 +37,17 @@ priv fn full(song: Song, v: Value) -> str {
 
 test "these functions play what Strudel plays" {
     let cases: Vec<(str, str)> = [
+        (r#"s("a b").chop("<1 2>")"#, "0-1/2 s=a begin=0.0 end=1.0, 1/2-1 s=b begin=0.0 end=1.0, 1-5/4 s=a begin=0.0 end=0.5, 5/4-3/2 s=a begin=0.5 end=1.0, 3/2-7/4 s=b begin=0.0 end=0.5, 7/4-2 s=b begin=0.5 end=1.0"),
+        (r#"s("a").begin(.5).end(1).chop(2)"#, "0-1/2 s=a begin=0.5 end=0.75, 1/2-1 s=a begin=0.75 end=1.0, 1-3/2 s=a begin=0.5 end=0.75, 3/2-2 s=a begin=0.75 end=1.0"),
+        (r#"s("a b").striate(2)"#, "0-1/4 s=a begin=0.0 end=0.5, 1/4-1/2 s=b begin=0.0 end=0.5, 1/2-3/4 s=a begin=0.5 end=1.0, 3/4-1 s=b begin=0.5 end=1.0, 1-5/4 s=a begin=0.0 end=0.5, 5/4-3/2 s=b begin=0.0 end=0.5, 3/2-7/4 s=a begin=0.5 end=1.0, 7/4-2 s=b begin=0.5 end=1.0"),
+        (r#"s("a").slice("<4 8>", "0 1")"#, "0-1/2 s=a begin=0.0 end=0.25, 1/2-1 s=a begin=0.25 end=0.5, 1-3/2 s=a begin=0.0 end=0.125, 3/2-2 s=a begin=0.125 end=0.25"),
+        (r#"s("a b").slice(4, "0 1 2")"#, "0-1/3 s=a begin=0.0 end=0.25, 1/3-2/3 s=a begin=0.25 end=0.5, 2/3-1 s=b begin=0.5 end=0.75, 1-4/3 s=a begin=0.0 end=0.25, 4/3-5/3 s=a begin=0.25 end=0.5, 5/3-2 s=b begin=0.5 end=0.75"),
+        (r#"s("a").splice(8, "0 [1 2]")"#, "0-1/2 s=a speed=0.125 begin=0.0 end=0.125 unit=1.0, 1/2-3/4 s=a speed=0.25 begin=0.125 end=0.25 unit=1.0, 3/4-1 s=a speed=0.25 begin=0.25 end=0.375 unit=1.0, 1-3/2 s=a speed=0.125 begin=0.0 end=0.125 unit=1.0, 3/2-7/4 s=a speed=0.25 begin=0.125 end=0.25 unit=1.0, 7/4-2 s=a speed=0.25 begin=0.25 end=0.375 unit=1.0"),
+        (r#"s("a").chop(4).loopAt(2)"#, "0-1/2 s=a speed=0.25 begin=0.0 end=0.25 unit=1.0, 1/2-1 s=a speed=0.25 begin=0.25 end=0.5 unit=1.0, 1-3/2 s=a speed=0.25 begin=0.5 end=0.75 unit=1.0, 3/2-2 s=a speed=0.25 begin=0.75 end=1.0 unit=1.0"),
+        (r#"s("a").loopAt(2).chop(4)"#, "0-1/2 s=a speed=0.25 begin=0.0 end=0.25 unit=1.0, 1/2-1 s=a speed=0.25 begin=0.25 end=0.5 unit=1.0, 1-3/2 s=a speed=0.25 begin=0.5 end=0.75 unit=1.0, 3/2-2 s=a speed=0.25 begin=0.75 end=1.0 unit=1.0"),
+        (r#"s("a b").fit()"#, "0-1/2 s=a speed=1.0 unit=1.0, 1/2-1 s=b speed=1.0 unit=1.0, 1-3/2 s=a speed=1.0 unit=1.0, 3/2-2 s=b speed=1.0 unit=1.0"),
+        (r#"s("a").slice(4, "0 1").fit()"#, "0-1/2 s=a speed=0.25 begin=0.0 end=0.25 unit=1.0, 1/2-1 s=a speed=0.25 begin=0.25 end=0.5 unit=1.0, 1-3/2 s=a speed=0.25 begin=0.0 end=0.25 unit=1.0, 3/2-2 s=a speed=0.25 begin=0.25 end=0.5 unit=1.0"),
+        (r#"s("a").speed(2).unit("c")"#, "0-1 s=a speed=2.0 unit=1.0, 1-2 s=a speed=2.0 unit=1.0"),
         (r#""a b".fast("<1 2>")"#, "0-1/2 a, 1/2-1 b, 1-5/4 a, 5/4-3/2 b, 3/2-7/4 a, 7/4-2 b"),
         (r#""a b".slow(2)"#, "0-1 a, 1-2 b"),
         (r#""a b".early(.25)"#, "1/4-3/4 b, 3/4-5/4 a, 5/4-7/4 b, 7/4-9/4 a"),

@@ -65,6 +65,12 @@ pub enum Warp {
     Linger
     /// Moves the start of each event later by a fraction of its length.
     Press
+    /// Cuts each sound into equal pieces of its sample, played one after another.
+    Chop
+    /// Sets the speed so that the sample, or the piece of it, lasts as long as its event.
+    Fit
+    /// Stretches the pattern, and the sample with it, over this many cycles.
+    LoopAt
     Degrade
     KeepDegraded
 }
@@ -110,6 +116,9 @@ priv enum Node {
     Arp { pat: Pat, index: Pat }
     /// The piece `begin..end` of each cycle, stretched to fill it.
     Zoom { pat: Pat, begin: Time, end: Time }
+    /// Pieces of a sample, picked by the numbers of `index`. The sample is cut at the `marks` places
+    /// from `first`, or into `count` equal pieces when there are none.
+    Slices { index: Pat, count: Pat, first: u64, marks: u64 }
     /// Loops `cycles` cycles from `begin`.
     Ribbon { pat: Pat, begin: Time, cycles: Time }
 }
@@ -132,6 +141,12 @@ pub struct Song {
     priv depths: Vec<u64>
     priv steps: Vec<Step>
     priv words: Vec<str>
+    /// Where samples are cut, from 0 to 1.
+    priv marks: Vec<f64> = []
+    /// The sound files `samples(...)` names. Whoever plays the song has to read them.
+    pub files: Vec<SampleFile> = []
+    /// The folders `samples(...)` names, for whoever plays the song to look in.
+    pub folders: Vec<SampleFolder> = []
     priv seeds: u64 = 0
     /// What plays.
     pub root: Pat
@@ -181,6 +196,7 @@ priv fn Song.depth_with(s: Song, node: Node) -> u64 {
         .Control { pat, .. } | .Zoom { pat, .. } | .Ribbon { pat, .. } => [pat]
         .Scale { pat, name } => [pat, name]
         .Arp { pat, index } => [pat, index]
+        .Slices { index, count, .. } => [index, count]
     }
     for p in parts { below = std.num.max(below, s.depths[p.id.to_u64()]) }
     for i in first..first + count { below = std.num.max(below, s.depths[s.steps[i].pat.id.to_u64()]) }
@@ -365,6 +381,20 @@ pub fn Song.pick(mut s: Song, how: Pick, wraps: bool, index: Pat, pats: [Pat]) -
 
 /// Plays the notes of each chord in `pat` one at a time, in the order `index` gives.
 pub fn Song.arp(mut s: Song, pat: Pat, index: Pat) -> Pat { s.push(.Arp { pat, index }) }
+
+/// Pieces of a sample cut into `count` equal parts, in the order and rhythm of `index`.
+pub fn Song.slices(mut s: Song, index: Pat, count: Pat) -> Pat {
+    s.push(.Slices { index, count, first: 0, marks: 0 })
+}
+
+/// Pieces of a sample cut at each of `places`, which go from 0 to 1.
+pub fn Song.slices_at(mut s: Song, index: Pat, places: [f64]) -> Pat {
+    if places.len() == 0 || s.is_full() { return s.silence() }
+    let first = s.marks.len()
+    for x in places { s.marks.push(x) }
+    let count = s.num(places.len().to_f64())
+    s.push(.Slices { index, count, first, marks: places.len() })
+}
 
 /// Stretches the piece `begin..end` of each cycle to fill it.
 pub fn Song.zoom(mut s: Song, pat: Pat, begin: Time, end: Time) -> Pat {
@@ -638,6 +668,29 @@ priv fn query_node(s: Song, node: Node, span: Span, mut run: Run) {
                 }
             }
         }
+        .Slices { index, count, first, marks } => {
+            for h in collect(s, index, span, mut run) {
+                for n in collect(s, count, h.extent(), mut run) {
+                    if h.part.overlap(n.part) is .Some(part) && h.value is .Num(x) && n.value is .Num(many) {
+                        if !(many >= 1.0 && many < 4097.0) { continue }
+                        // Numbers past the last piece start again at the first.
+                        let whole = std.f64.floor(x)
+                        let i = wrap(whole.to_i64(), many.to_i64())
+                        let c = Controls {}
+                        if marks > 0 {
+                            c.put(BEGIN, s.marks[first + i.to_u64()])
+                            c.put(END, if i.to_u64() + 1 < marks { s.marks[first + i.to_u64() + 1] } else { 1.0 })
+                        } else {
+                            // `0.5` is halfway between two pieces.
+                            let from = i.to_f64() + (x - whole)
+                            c.put(BEGIN, from / many.to_i64().to_f64())
+                            c.put(END, (from + 1.0) / many.to_i64().to_f64())
+                        }
+                        emit(mut run, Hap { part, value: .Sound(c), ..h })
+                    }
+                }
+            }
+        }
         .Zoom { pat, begin, end } => each_cycle(span, mut run) { cycle, part, run =>
             let base = Time.int(cycle)
             let rate = end.sub(begin)
@@ -755,6 +808,7 @@ priv fn query_warp(s: Song, op: Warp, pat: Pat, x: f64, seed: u64, span: Span, m
                 let whole = h.extent()
                 let width = whole.length().div(Time.int(n))
                 for i in 0..n {
+                    if run.left == 0 { return }
                     let begin = whole.begin.add(width.mul(Time.int(i)))
                     let slice = Span { begin, end: begin.add(width) }
                     if slice.overlap(h.part) is .Some(part) {
@@ -805,6 +859,50 @@ priv fn query_warp(s: Song, op: Warp, pat: Pat, x: f64, seed: u64, span: Span, m
                 let whole = h.extent()
                 let late = Span { begin: whole.begin.add(whole.length().mul(by)), end: whole.end }
                 if late.overlap(h.part) is .Some(part) { emit(mut run, Hap { whole: .Some(late), part, ..h }) }
+            }
+        }
+        .Chop => {
+            let n = x.to_i64()
+            if n < 1 || n > 1024 { return }
+            for h in collect(s, pat, span, mut run) {
+                let whole = h.extent()
+                let width = whole.length().div(Time.int(n))
+                for i in 0..n {
+                    if run.left == 0 { return }
+                    let begin = whole.begin.add(width.mul(Time.int(i)))
+                    let slice = Span { begin, end: begin.add(width) }
+                    if slice.overlap(h.part) is .Some(part) {
+                        let value = if h.value is .Sound(c) { Value.Sound(c.piece(i, n)) } else { h.value }
+                        emit(mut run, Hap { whole: .Some(slice), part, value, ..h })
+                    }
+                }
+            }
+        }
+        .Fit => {
+            for h in collect(s, pat, span, mut run) {
+                let value = h.value
+                if h.value is .Sound(plain) {
+                    let c = plain
+                    let size = c.value_or(END, 1.0) - c.value_or(BEGIN, 0.0)
+                    c.put(SPEED, size * s.cps / h.extent().length().to_f64())
+                    c.put(UNIT, 1.0)
+                    value = .Sound(c)
+                }
+                emit(mut run, Hap { value, ..h })
+            }
+        }
+        .LoopAt => {
+            let t = Time.from_f64(x)
+            if t.num <= 0 { return }
+            let from = run.out.len()
+            query_scaled(s, pat, Time.int(1).div(t), zero, span, mut run)
+            for i in from..run.out.len() {
+                if run.out[i].value is .Sound(plain) {
+                    let c = plain
+                    c.put(SPEED, s.cps / x)
+                    c.put(UNIT, 1.0)
+                    run.out[i].value = .Sound(c)
+                }
             }
         }
         .RepeatCycles => {
@@ -962,6 +1060,24 @@ priv fn as_number(s: Song, v: Value, mut run: Run) -> Option<Value> {
     .None
 }
 
+priv fn unit_named(text: str) -> Option<f64> {
+    match text {
+        "r" => .Some(0.0)
+        "c" => .Some(1.0)
+        _ => .None
+    }
+}
+
+/// Piece `i` of `n` of the part of the sample that `c` plays.
+priv fn Controls.piece(c: Controls, i: i64, n: i64) -> Controls {
+    let begin = c.value_or(BEGIN, 0.0)
+    let size = c.value_or(END, 1.0) - begin
+    let out = c
+    out.put(BEGIN, begin + size * i.to_f64() / n.to_f64())
+    out.put(END, begin + size * (i + 1).to_f64() / n.to_f64())
+    out
+}
+
 priv fn to_control(s: Song, slot: u64, v: Value, mut run: Run) -> Option<Value> {
     let c = Controls {}
     match v {
@@ -976,6 +1092,14 @@ priv fn to_control(s: Song, slot: u64, v: Value, mut run: Run) -> Option<Value> 
         .Word(id) => {
             // `bd:3` is sound `bd`, variation 3, and `800:10` can set a filter and its resonance.
             let text = s.words[id.to_u64()].clone()
+            if slot == UNIT {
+                let .Some(unit) = unit_named(text) else {
+                    run.bad_note = .Some(id)
+                    return .None
+                }
+                c.put(UNIT, unit)
+                return .Some(.Sound(c))
+            }
             let k: u64 = 0
             for piece in text.split(":") {
                 if companion(slot, k) is .Some(target) {

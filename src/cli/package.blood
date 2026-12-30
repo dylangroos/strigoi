@@ -1,9 +1,9 @@
 /// The `strigoi` command: play a song file live, or render it to WAV.
 Package {
     name: "strigoi_cli"
-    version: "0.2.2"
+    version: "0.3.0"
     entry: "strigoi_cli.main"
     caps: [.Fs, .Env, .Stdio, .Process, .Clock]
     test_caps: [.Fs, .Stdio, .Process, .Clock]
-    deps: [Dep { name: "strigoi", caps: [] }]
+    deps: [Dep { name: "strigoi", caps: [] }, Dep { name: "audio", source: .Blood, caps: [] }]
 }

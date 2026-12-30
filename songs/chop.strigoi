@@ -1,0 +1,6 @@
+setcpm(168/4)
+samples({ bats: 'bats.wav' }, './samples')
+
+// eight pieces of one drum loop, in a new order
+drums: s("bats").splice(8, "<[0 1 2 3 4 5 6 7] [0 1 [2 2] 3 0 0 6 [7 7*3]]>").gain(.9)
+bass:  note("<c1 [c1 eb1] ab0 bb0>(3,8)").s("sawtooth").lpf(300).lpenv(2).decay(.2).distort(.3).gain(.5)

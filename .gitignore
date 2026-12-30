@@ -2,3 +2,4 @@
 /strigoi
 /strigoi_cli
 *.wav
+!songs/samples/*.wav

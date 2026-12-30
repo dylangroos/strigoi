@@ -1,0 +1,197 @@
+/// Reading the sound files a song names.
+namespace strigoi_cli
+
+/// Where a song's files are looked for.
+priv struct Place {
+    /// The folder of the song, ending in `/`, or empty for the current one.
+    dir: str = ""
+    /// What `~` stands for.
+    home: str = ""
+}
+
+/// Largest file that is read.
+priv const MAX_FILE: u64 = 100_000_000
+/// Most sound one song may play, in frames: half an hour at the usual rate, which takes about 700 MB.
+priv const MAX_FRAMES: u64 = 86_400_000
+
+priv fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { end = i + 1 } }
+    path[..end].clone()
+}
+
+priv fn Place.full(p: Place, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    if path.starts_with("~/") && p.home != "" { return "${p.home}${path[1..]}" }
+    "${p.dir}$path"
+}
+
+/// Runs a song text, and reads the samples it plays into `clips`.
+priv fn open(src: str, place: Place, mut clips: strigoi.Clips) -> strigoi.Song needs { std.sys.Fs } fails { strigoi.Problem } {
+    // Most songs need nothing from the disk.
+    if !src.contains("samples") { return strigoi.load(src)? }
+    let song = strigoi.eval(src)?
+    look_in_folders(mut song, place)?
+    song.ready()?
+    // All of them first, so that a missing one is found before anything big is read.
+    for f in song.needed() { if !clips.has(f.path) { look_at(place.full(f.path), f)? } }
+    let total: u64 = 0
+    let counted: Set<str> = Set.new()
+    for f in song.needed() {
+        if !counted.insert(f.path.clone()) { continue }
+        if !clips.has(f.path) { clips.add(f.path, read_clip(place.full(f.path), f)?) }
+        total += clips.frames(f.path)
+        if total > MAX_FRAMES { fail strigoi.Problem { at: f.at, what: "this song plays too many samples to keep in memory" } }
+    }
+    song
+}
+
+/// What is at `path`, or at the end of the links there.
+priv fn target(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let about = std.sys.Fs.stat(path)?
+    if about.kind == .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } else { about }
+}
+
+/// The files read so far, and when each was last changed.
+priv struct Shelf {
+    paths: Vec<str> = []
+    times: Vec<std.time.Timestamp> = []
+}
+
+/// Drops the clips whose files have changed since the last time, so that they are read again.
+priv fn drop_changed(shelf: Shelf, place: Place, mut clips: strigoi.Clips) needs { std.sys.Fs } {
+    for i in 0..shelf.paths.len() {
+        let path = shelf.paths[i].clone()
+        let about = target(place.full(path)) catch { std.sys.IoError { .. } => continue }
+        if about.modified != shelf.times[i] { clips.drop(path) }
+    }
+}
+
+/// Notes the files that `song` plays.
+priv fn note_files(mut shelf: Shelf, place: Place, song: strigoi.Song) needs { std.sys.Fs } {
+    shelf.paths.clear()
+    shelf.times.clear()
+    for f in song.needed() {
+        let about = target(place.full(f.path)) catch { std.sys.IoError { .. } => continue }
+        shelf.paths.push(f.path.clone())
+        shelf.times.push(about.modified)
+    }
+}
+
+priv fn look_at(path: str, f: strigoi.SampleFile) needs { std.sys.Fs } fails { strigoi.Problem } {
+    // Only the last part counts, because the path itself can start with a dot.
+    if !strigoi.is_sample_file(path[folder_of(path).len()..]) {
+        fail strigoi.Problem { at: f.at, what: "only WAV files can be played; `ffmpeg -i sound.mp3 sound.wav` makes one" }
+    }
+    let about = target(path) catch {
+        std.sys.IoError { .. } => fail strigoi.Problem { at: f.at, what: "$NO_FILE `$path` that can be read" }
+    }
+    // Reading a device or a pipe might never end.
+    if about.kind != .File { fail strigoi.Problem { at: f.at, what: "`${f.path}` is not a file" } }
+    if about.len > MAX_FILE { fail strigoi.Problem { at: f.at, what: "`${f.path}` is over 100 MB, which is too big" } }
+}
+
+/// True when a song may play once a file has arrived, or has been copied to its end.
+priv fn may_arrive(note: str) -> bool {
+    note.contains(NO_FILE) || note.contains("there is no folder") || note.contains("there are no WAV files")
+        || note.contains("can't be played (") || note.contains("has no sound in it")
+}
+
+/// How the message about a missing file starts.
+priv const NO_FILE: str = "there is no file"
+
+priv fn read_clip(path: str, f: strigoi.SampleFile) -> strigoi.Clip needs { std.sys.Fs } fails { strigoi.Problem } {
+    try {
+        let clip = strigoi.Clip.from_wav(std.sys.Fs.read(path)?)?
+        if clip.frames() == 0 { fail strigoi.Problem { at: f.at, what: "`${f.path}` has no sound in it" } }
+        clip
+    } catch {
+        std.sys.IoError { .. } => fail strigoi.Problem { at: f.at, what: "$NO_FILE `$path` that can be read" }
+        audio.Error { detail } => fail strigoi.Problem { at: f.at, what: "`${f.path}` can't be played ($detail); saving it as a WAV again may help" }
+        strigoi.Problem { at, what } => fail strigoi.Problem { at, what }
+    }
+}
+
+priv fn listed(path: str, at: u64) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { strigoi.Problem } {
+    let all = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => fail strigoi.Problem { at, what: "there is no folder `$path` that can be read" }
+    }
+    all.sort_by(|a, b| a.name.cmp(b.name))
+    all
+}
+
+/// Names the sounds in each folder the song asks for: one for each file, and one for each folder inside it,
+/// whose files are its variations.
+priv fn look_in_folders(mut song: strigoi.Song, place: Place) needs { std.sys.Fs } fails { strigoi.Problem } {
+    let folders: Vec<(str, u64)> = []
+    for f in song.folders { folders.push((f.path.clone(), f.at)) }
+    for (path, at) in folders {
+        let base = if path.ends_with("/") { path.clone() } else { "$path/" }
+        let found: Vec<strigoi.SampleFile> = []
+        for entry in listed(place.full(base), at)? {
+            if entry.name.starts_with(".") { continue }
+            let inside = "$base${entry.name}"
+            // A link can lead to either, so the target decides.
+            let kind = (target(place.full(inside)) catch { std.sys.IoError { .. } => continue }).kind
+            let name = strigoi.sample_name(entry.name)
+            if kind == .File && strigoi.is_sample_file(entry.name) {
+                found.push(strigoi.SampleFile { name, path: inside, at })
+            } else if kind == .Dir {
+                for file in listed(place.full("$inside/"), at) ?? [] {
+                    if strigoi.is_sample_file(file.name) {
+                        found.push(strigoi.SampleFile { name: name.clone(), path: "$inside/${file.name}", at })
+                    }
+                }
+            }
+        }
+        if found.len() == 0 { fail strigoi.Problem { at, what: "there are no WAV files in `$path`" } }
+        song.fill_folder(at, move found)?
+    }
+}
+
+test "paths start at the song" {
+    let p = Place { dir: folder_of("music/a.strigoi"), home: "/home/me" }
+    assert p.full("x.wav") == "music/x.wav"
+    assert p.full("/x.wav") == "/x.wav"
+    assert p.full("~/x.wav") == "/home/me/x.wav"
+    assert folder_of("a.strigoi") == ""
+}
+
+/// What `src`, a song in `dir`, says when it is opened.
+priv fn opened(src: str, dir: str) -> str needs { std.sys.Fs } {
+    let clips = strigoi.Clips.new()
+    try {
+        let song = open(src, Place { dir: dir.clone() }, mut clips)?
+        let out = ""
+        for f in song.needed() { out.push("${f.name}=${f.path} ${clips.frames(f.path) > 10_000}") }
+        out
+    } catch { strigoi.Problem { at, what } => "$at: $what" }
+}
+
+test "samples open however the song is reached" {
+    provide { std.sys.Host } {
+        let src = "samples({ b: 'samples/bats.wav' }); s(\"b\")"
+        for dir in ["songs/", "./songs/", "src/../songs/"] { assert opened(src, dir) == "b=samples/bats.wav true" }
+        assert opened("samples({ b: './bats.wav' }); s(\"b\")", "songs/samples/") == "b=./bats.wav true"
+    }
+}
+
+test "a folder names its files, and a later name replaces an earlier one" {
+    provide { std.sys.Host } {
+        assert opened("samples('./samples'); s(\"bats\")", "songs/") == "bats=./samples/bats.wav true"
+        // `songs` holds a folder called `samples`, which is one sound.
+        assert opened("samples('.'); s(\"samples\")", "songs/") == "samples=./samples/bats.wav true"
+        let named = "samples({ bats: './samples/bats.wav' })"
+        assert opened("$named; samples('samples'); s(\"bats\")", "songs/") == "bats=samples/bats.wav true"
+        assert opened("samples('samples'); $named; s(\"bats\")", "songs/") == "bats=./samples/bats.wav true"
+    }
+}
+
+test "files that can't be played are explained" {
+    provide { std.sys.Host } {
+        assert opened("samples({ b: 'no.wav' }); s(\"b\")", "songs/").contains("there is no file `songs/no.wav`")
+        assert opened("samples({ b: 'a.mp3' }); s(\"b\")", "songs/").contains("only WAV files")
+        assert opened("samples('nowhere'); s(\"b\")", "songs/").contains("there is no folder")
+        assert opened("samples('../src'); s(\"b\")", "songs/").contains("there are no WAV files")
+    }
+}

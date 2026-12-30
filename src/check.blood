@@ -15,11 +15,17 @@ priv enum Need {
 /// Runs a song text like `eval`, and refuses a song that could not be played as it is written.
 pub fn load(src: str) -> Song fails { Problem } {
     let song = eval(src)?
-    song.check()?
-    if song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense {
+    song.ready()?
+    song
+}
+
+/// Fails if the song could not be played as it is written. A song that names folders of samples needs
+/// their files added first, with `Song.fill_folder`.
+pub fn Song.ready(s: Song) fails { Problem } {
+    s.check()?
+    if s.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense {
         fail Problem { at: 0, what: "this song has too many events at once" }
     }
-    song
 }
 
 /// Fails at the first sound, note, number or scale that does not exist.
@@ -31,7 +37,7 @@ pub fn Song.check(s: Song) fails { Problem } {
 /// True when `node` holds sounds, and not plain numbers or words.
 priv fn holds_sounds(s: Song, node: Pat) -> bool {
     match s.nodes[node.id.to_u64()] {
-        .Control { .. } => true
+        .Control { .. } | .Slices { .. } => true
         .Joined { left, right, .. } => holds_sounds(s, left) || holds_sounds(s, right)
         .Warped { pat, .. } | .Struct { pat, .. } | .Mask { pat, .. } | .Euclid { pat, .. } | .Scale { pat, .. }
             | .Arp { pat, .. } | .Zoom { pat, .. } | .Ribbon { pat, .. } => holds_sounds(s, pat)
@@ -80,6 +86,10 @@ priv fn check_pat(s: Song, node: Pat, need: Need, mut seen: Set<(u32, u64)>) fai
         }
         .Warped { pat, .. } | .Struct { pat, .. } | .Mask { pat, .. } | .Euclid { pat, .. } | .Arp { pat, .. }
             | .Zoom { pat, .. } | .Ribbon { pat, .. } => check_pat(s, pat, need, mut seen)?
+        .Slices { index, count, .. } => {
+            check_pat(s, index, .Slot(BEGIN), mut seen)?
+            check_pat(s, count, .Slot(BEGIN), mut seen)?
+        }
         .Rev(pat) | .Floor(pat) => check_pat(s, pat, need, mut seen)?
     }
 }
@@ -96,8 +106,9 @@ priv fn misfit(s: Song, value: Value, need: Need) -> Option<str> {
             if to_control(s, slot, value, mut run) is .Some(.Sound(c)) {
                 if slot != S || c.lookup(S) is .None { return .None }
                 let name = s.word(c.value_or(S, 0.0).to_u32())
-                return if is_sound(name) { .None } else { .Some("there is no sound called `$name`") }
+                return if is_sound(name) || s.has_sample(name) { .None } else { .Some("there is no sound called `$name`") }
             }
+            if slot == UNIT { return .Some("`unit` takes `r` or `c`") }
             .Some(if slot == S { "there is no sound called `$text`" } else { "`$text` is not a note or a number" })
         }
     }

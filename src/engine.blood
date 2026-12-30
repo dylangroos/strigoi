@@ -17,7 +17,7 @@ priv const BLOCK_BUDGET: u64 = 20_000
 priv const GRID: i64 = 1_048_576
 
 @derive(Copy, Eq)
-priv enum Source { Osc(audio.OscShape), Supersaw, Noise, Pluck, Drum }
+priv enum Source { Osc(audio.OscShape), Supersaw, Noise, Pluck, Drum, Sample }
 
 /// A drum is a falling tone plus filtered noise. Times are decay constants in seconds.
 @derive(Copy)
@@ -70,7 +70,7 @@ priv fn source_named(name: str) -> Option<Source> {
     }
 }
 
-/// True when the synth can play a sound of this name.
+/// True when the synth can play a sound of this name without a sample.
 pub fn is_sound(name: str) -> bool { source_named(name) is .Some(_) }
 
 @derive(Copy)
@@ -149,7 +149,30 @@ priv struct Voice {
     /// Keeps the band filter's loudest pitch at the same level however narrow it is.
     band_level: f32 = 1.0
     hiss: audio.CytomicSvf = audio.CytomicSvf {}
+    /// For a sample: which one, the frame it has reached, and how many frames it moves each time.
+    clip: u64 = 0
+    spot: f64 = 0.0
+    stride: f64 = 0.0
+    /// The place it stops at, and how many frames it takes to fade before that.
+    edge: f64 = 0.0
+    fade_out: f64 = 1.0
+    /// How loud it was lately.
+    recent: f32 = 0.0
+    /// The part that repeats, in frames, once there is one.
+    lap_from: f64 = 0.0
+    lap_to: f64 = 0.0
+    /// Sounds with the same number here cut each other off. 0 is none.
+    cut: u32 = 0
+    /// The age at which another sound cuts this one off.
+    choke: u32 = 0xFFFF_FFFF
 }
+
+/// Frames a sound takes to fade once it is cut off.
+priv const CHOKE_FRAMES: u32 = 240
+
+/// A file the song plays under the name with this word id.
+@derive(Copy)
+priv struct Piece { word: u32, note: Option<f64>, clip: u64 }
 
 /// Attack, decay and release times in seconds, and a sustain level.
 @derive(Copy)
@@ -212,6 +235,9 @@ pub struct Glow {
 /// Plays one song at a time.
 pub struct Engine {
     pub song: Song
+    /// The samples it has. Add the ones a song needs before switching to it.
+    pub clips: Clips = Clips {}
+    priv pieces: Vec<Piece> = []
     voices: Vec<Voice>
     saws: Vec<audio.UnisonSupersaw>
     plucks: Vec<audio.PluckVoice>
@@ -272,6 +298,57 @@ pub fn Engine.swap(mut e: Engine, move song: Song) {
     e.trouble = .None
     e.halted = false
     e.glows.clear()
+    e.find_pieces()
+}
+
+/// Looks up the song's samples, so that starting one is quick.
+priv fn Engine.find_pieces(mut e: Engine) {
+    e.pieces.clear()
+    let ids: Map<str, u32> = Map.new()
+    for i in 0..e.song.words.len() { let _ = ids.insert(e.song.words[i].clone(), i.to_u32()) }
+    for f in e.song.needed() {
+        if find_clip(e.clips, f.path) is .Some(clip) {
+            e.pieces.push(Piece { word: ids.get(f.name) ?? 0, note: f.note, clip })
+        }
+    }
+}
+
+/// Forgets the samples that neither the song nor a sounding note uses.
+pub fn Engine.forget_clips(mut e: Engine) {
+    let used: Set<u64> = Set.new()
+    for p in e.pieces { let _ = used.insert(p.clip) }
+    for v in e.voices { if v.active && v.source == .Sample { let _ = used.insert(v.clip) } }
+    for i in 0..e.clips.paths.len() { if !used.contains(i) { drop_clip(mut e.clips, i) } }
+}
+
+/// The file to play for a sound: variation `n` of the ones tuned nearest to its note.
+priv fn Engine.pick_piece(e: Engine, word: u32, c: Controls) -> Option<Piece> {
+    let count: i64 = 0
+    let least = std.f64.INFINITY
+    let note = c.value_or(NOTE, 36.0)
+    for p in e.pieces {
+        if p.word != word { continue }
+        let away = ((p.note ?? note) - note).abs()
+        if away < least {
+            least = away
+            count = 0
+        }
+        if away == least { count += 1 }
+    }
+    if count == 0 { return .None }
+    let k = wrap(bounded(c, N, 0.0, -100_000.0, 100_000.0).to_i64(), count)
+    for p in e.pieces {
+        if p.word != word || ((p.note ?? note) - note).abs() != least { continue }
+        if k == 0 { return .Some(p) }
+        k -= 1
+    }
+    .None
+}
+
+/// True while a sample is still running, even through a quiet part.
+pub fn Engine.is_running(e: Engine) -> bool {
+    for v in e.voices { if v.active && v.source == .Sample { return true } }
+    false
 }
 
 /// Drops display marks that ended before `frame`.
@@ -339,7 +416,7 @@ priv fn Engine.pick_voice(mut e: Engine) -> u64 {
     for i in 0..VOICES {
         if !e.voices[i].active { return i }
         let level = e.voices[i].loudness()
-        if level < least {
+        if level < least || (level == least && e.voices[i].age > e.voices[quietest].age) {
             quietest = i
             least = level
         }
@@ -351,6 +428,8 @@ priv fn Engine.pick_voice(mut e: Engine) -> u64 {
 
 /// How much a voice would be missed. A note that is still held counts at the level it is heading for.
 priv fn Voice.loudness(v: Voice) -> f32 {
+    // A file can be quiet long before it ends.
+    if v.source == .Sample && v.age > 480 { return v.recent }
     let now = if v.source == .Drum {
         std.f32.max(v.tone_env * v.drum.tone, v.noise_env * (v.drum.noise + v.drum.metal))
     } else {
@@ -374,14 +453,23 @@ priv fn optional(c: Controls, slot: u64, lo: f64, hi: f64) -> Option<f32> {
 
 priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
     let name: str = if c.lookup(S) is .Some(id) { e.song.word(id.to_u32()) } else { "triangle" }
-    let .Some(source) = source_named(name) else {
+    let piece: Option<Piece> = if c.lookup(S) is .Some(id) { e.pick_piece(id.to_u32(), c) } else { .None }
+    if piece is .None && e.song.has_sample(name) {
+        e.complain("the sample `$name` is not loaded")
+        return
+    }
+    let kind: Option<Source> = if piece is .Some(_) { .Some(.Sample) } else { source_named(name) }
+    let .Some(source) = kind else {
         e.complain("there is no sound called `$name`")
         return
     }
+    // A sample can run backwards, and stands still at speed 0.
+    let speed = bounded(c, SPEED, 1.0, if source == .Sample { -1000.0 } else { 0.05 }, if source == .Sample { 1000.0 } else { 20.0 })
+    if speed == 0.0 { return }
+    // `fit` and `loopAt` stretch files. A synth has no length to stretch.
+    if source != .Sample && c.value_or(UNIT, 0.0) == 1.0 { speed = 1.0 }
     e.started += 1
-    let slot = e.pick_voice()
-    let speed = bounded(c, SPEED, 1.0, 0.05, 20.0)
-    let note = bounded(c, NOTE, if source == .Drum { 60.0 } else { 48.0 + c.value_or(N, 0.0) }, -20.0, 135.0)
+    let note = bounded(c, NOTE, if source == .Drum { 60.0 } else if source == .Sample { 36.0 } else { 48.0 + c.value_or(N, 0.0) }, -20.0, 135.0)
     let hz = midi_hz(note.to_f64()).to_f32()
     let gain = bounded(c, GAIN, 0.8, 0.0, 4.0) * bounded(c, VELOCITY, 1.0, 0.0, 4.0)
     let (left, right) = audio.equal_power_pan(bounded(c, PAN, 0.5, 0.0, 1.0) * 2.0 - 1.0)
@@ -391,15 +479,16 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         .Noise => 0.22
         .Pluck => 0.75
         .Drum => 0.85
+        .Sample => 1.0
     }
     // A decay without a sustain level means a sound that dies away.
-    let sustain: f64 = if c.has(DECAY) { 0.0 } else if source == .Pluck { 1.0 } else { 0.6 }
+    let sustain: f64 = if c.has(DECAY) { 0.0 } else if source is .Pluck | .Sample { 1.0 } else { 0.6 }
     let v = Voice {
         active: true
         source
         wait
         hold: (std.f64.clamp(seconds * c.value_or(CLIP, 1.0), 0.005, 600.0) * RATE.to_f64()).to_u32()
-        hz: hz * speed
+        hz: hz * speed.abs()
         speed
         detune: bounded(c, DETUNE, 18.0, 0.0, 60.0)
         attack: bounded(c, ATTACK, 0.002, 0.001, 60.0)
@@ -419,7 +508,7 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         }
         hpf: optional(c, HPF, 20.0, 20_000.0)
         bpf: optional(c, BPF, 20.0, 20_000.0)
-        bent: hz * speed
+        bent: hz * speed.abs()
         vib: bounded(c, VIB, 0.0, 0.0, 100.0)
         vibmod: bounded(c, VIBMOD, 0.5, -48.0, 48.0)
         penv: bounded(c, PENV, 0.0, -96.0, 96.0)
@@ -461,6 +550,13 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         v.noise_env = 1.0
         v.hiss.set_params(v.drum.noise_hz * (0.7 + 0.3 * tune), 0.8)
     }
+    if piece is .Some(p) {
+        // Files are taken to be at C2 when the song does not say, as in Strudel.
+        let bent = std.f64.exp2((note.to_f64() - (p.note ?? 36.0)) / 12.0)
+        if !v.play_clip(e.clips.clips[p.clip], c, bent) { return }
+        v.clip = p.clip
+    }
+    let slot = e.pick_voice()
     if source == .Supersaw { e.saws[slot] = audio.UnisonSupersaw.new(e.started) }
     if source == .Pluck {
         e.plucks[slot].reset()
@@ -475,6 +571,18 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         v.band.set_params(cut, q)
         v.band_r = v.band
         v.band_level = 1.0 / q
+    }
+    v.cut = bounded(c, CUT, 0.0, 0.0, 1_000_000.0).to_u32()
+    if v.cut > 0 {
+        for other in mut e.voices {
+            if !other.active || other.cut != v.cut { continue }
+            // Sounds that start together play together. Otherwise the later one wins.
+            if wait > other.wait || other.age > 0 {
+                other.choke = std.num.min(other.choke, other.age + (wait - other.wait).to_u32())
+            } else if wait < other.wait {
+                v.choke = std.num.min(v.choke, (other.wait - wait).to_u32())
+            }
+        }
     }
     e.voices[slot] = v
 
@@ -494,6 +602,61 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         e.echo.wait = (bounded(c, DELAYTIME, 0.25, 0.02, 1.3) * RATE_F).to_u64()
         e.echo.feedback = bounded(c, DELAYFEEDBACK, 0.5, 0.0, 0.82)
     }
+}
+
+/// Sets a voice up to play its part of `clip`, `bent` times faster than usual. False if that part is empty.
+priv fn Voice.play_clip(mut v: Voice, clip: Clip, c: Controls, bent: f64) -> bool {
+    let frames = clip.frames().to_f64()
+    let from = bounded(c, BEGIN, 0.0, 0.0, 1.0).to_f64() * frames
+    let to = bounded(c, END, 1.0, 0.0, 1.0).to_f64() * frames
+    if to - from < 1.0 { return false }
+    // `speed` counts whole samples per second when a function such as `loopAt` or `fit` set it.
+    let usual = if c.value_or(UNIT, 0.0) == 1.0 { frames } else { clip.rate.to_f64() }
+    v.stride = std.f64.clamp(v.speed.to_f64() * bent * usual / RATE.to_f64(), -1000.0, 1000.0)
+    if v.stride == 0.0 { return false }
+    v.spot = if v.stride > 0.0 { from } else { to - 1.0 }
+    if !c.has(ATTACK) { v.attack = 0.001 }
+    if c.value_or(LOOP, 0.0) != 0.0 {
+        v.lap_from = if c.has(LOOPBEGIN) { bounded(c, LOOPBEGIN, 0.0, 0.0, 1.0).to_f64() * frames } else { from }
+        v.lap_to = if c.has(LOOPEND) { bounded(c, LOOPEND, 1.0, 0.0, 1.0).to_f64() * frames } else { to }
+        if v.lap_to - v.lap_from < 1.0 { v.lap_to = 0.0 }
+        if v.lap_to > 0.0 { return true }
+    }
+    // It fades just past its end, over the time the next slice needs to fade in, so that neighbours join up.
+    // The fade goes by the place in the file, and so a bend in pitch can't make it early or late.
+    let past = 48.0 * v.stride.abs()
+    v.edge = if v.stride > 0.0 { std.f64.min(to + past, frames) } else { std.f64.max(from - past, 0.0) }
+    v.fade_out = std.f64.min(48.0, (v.edge - v.spot).abs() / v.stride.abs() / 2.0)
+    // Without `clip` the part plays to its end, however short its step is.
+    let length = std.f64.min((to - from) / v.stride.abs(), 600.0 * RATE.to_f64())
+    if c.has(CLIP) { return true }
+    if c.has(RELEASE) {
+        let out = std.f64.min(v.release.to_f64() * RATE.to_f64(), length / 2.0)
+        v.hold = (length - out).to_u32()
+        v.release = std.f32.max((out / RATE.to_f64()).to_f32(), 0.0001)
+    } else {
+        v.hold = (600 * RATE).to_u32()
+    }
+    true
+}
+
+/// The next frame of a sample and its fade, or `.None` when its part is over.
+priv fn Voice.step_clip(mut v: Voice, clip: Clip) -> Option<(f32, f32, f32)> {
+    let (l, r) = clip_at(clip, v.spot)
+    let stride = if v.bent == v.hz { v.stride } else { v.stride * (v.bent / v.hz).to_f64() }
+    if v.lap_to > 0.0 {
+        v.spot += stride
+        let lap = v.lap_to - v.lap_from
+        if v.stride > 0.0 && v.spot >= v.lap_to || v.stride < 0.0 && v.spot < v.lap_from {
+            let turns = (v.spot - v.lap_from) / lap
+            v.spot = v.lap_from + (turns - std.f64.floor(turns)) * lap
+        }
+        return .Some((l, r, 1.0))
+    }
+    let left = (v.edge - v.spot) / stride
+    if left <= 0.0 { return .None }
+    v.spot += stride
+    .Some((l, r, if left >= v.fade_out { 1.0 } else { (left / v.fade_out).to_f32() }))
 }
 
 priv fn shape_of(c: Controls, attack: u64, decay: u64, sustain: u64, level: f64, release: u64) -> Shape {
@@ -669,19 +832,37 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
                     l = 0.5 * (a + b)
                     r = l
                 }
+                .Sample => {
+                    let next: Option<(f32, f32, f32)> = if v.clip < e.clips.clips.len() { v.step_clip(e.clips.clips[v.clip]) } else { .None }
+                    let .Some((a, b, fading)) = next else {
+                        e.voices[k].active = false
+                        continue
+                    }
+                    l = a
+                    r = b
+                    // Applied after the filters, which ring on for a moment.
+                    env *= fading
+                }
                 _ => {
                     l = audio.rng_bipolar(mut v.seed)
                     r = l
                 }
             }
         }
+        if v.age >= v.choke {
+            if v.age - v.choke >= CHOKE_FRAMES {
+                e.voices[k].active = false
+                continue
+            }
+            env *= 1.0 - (v.age - v.choke).to_f32() / CHOKE_FRAMES.to_f32()
+        }
         if v.noise > 0.0 {
             let hiss = v.noise * audio.rng_bipolar(mut v.seed)
             l += hiss
             r += hiss
         }
-        // Only the supersaw has two different sides. Everything else needs one filter for both.
-        let wide = v.source == .Supersaw
+        // Only these can have two different sides. Everything else needs one filter for both.
+        let wide = v.source is .Supersaw | .Sample
         if v.lpf is .Some(cut) {
             if v.age % CONTROL_EVERY == 0 {
                 let open = if v.lp_shape is .Some(shape) {
@@ -733,6 +914,7 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
         r *= amp * v.right
         v.last_l = l
         v.last_r = r
+        if v.source == .Sample { v.recent = std.f32.max(v.recent * 0.9998, std.f32.max(l.abs(), r.abs())) }
         dry_l += l
         dry_r += r
         room_l += l * v.room
@@ -806,18 +988,33 @@ pub struct Recording {
 priv const LONGEST_TAIL: u64 = 20 * RATE
 
 /// Plays `cycles` cycles from the start, then at least two seconds while the last notes ring out.
-pub fn record(move song: Song, cycles: u64) -> Recording {
+pub fn record(move song: Song, cycles: u64) -> Recording { record_with(move song, cycles, Clips {}) }
+
+/// Like `record`, for a song that plays samples.
+pub fn record_with(move song: Song, cycles: u64, move clips: Clips) -> Recording {
     let frames = (cycles.to_f64() / steady(song.cps) * RATE.to_f64()).to_u64() + 2 * RATE
     let out: Vec<f32> = Vec.with_capacity(frames * 2)
     let e = Engine.new(move song)
+    e.clips = move clips
+    e.find_pieces()
     e.stop = .Some(Time.int(cycles.to_i64()))
     e.render(mut out, frames)
     let piece = RATE / 4
     while e.frames < frames + LONGEST_TAIL {
         let top: f32 = 0.0
         for i in out.len() - 2 * piece..out.len() { top = std.f32.max(top, out[i].abs()) }
-        if top < 0.0005 { break }
+        if top < 0.0005 && !e.is_running() { break }
         e.render(mut out, piece)
+    }
+    // What still sounds after that long is faded out.
+    let last = std.num.min(piece, out.len() / 2)
+    if e.frames >= frames + LONGEST_TAIL {
+        for i in 0..last {
+            let k = (last - i).to_f32() / last.to_f32()
+            let at = out.len() - 2 * (last - i)
+            out[at] = out[at] * k
+            out[at + 1] = out[at + 1] * k
+        }
     }
     Recording { samples: move out, trouble: e.trouble.clone(), too_dense: e.halted }
 }

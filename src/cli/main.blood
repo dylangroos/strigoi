@@ -2,7 +2,7 @@
 namespace strigoi_cli
 
 /// Keep this the same as in both `package.blood` files.
-priv const VERSION: str = "0.2.2"
+priv const VERSION: str = "0.3.0"
 
 priv const HELP: str = """
 strigoi: live-coded music
@@ -60,7 +60,13 @@ priv fn value_text(song: strigoi.Song, v: strigoi.Value) -> str {
             let parts: Vec<str> = []
             for slot in 0..strigoi.CONTROL_NAMES.len() {
                 if c.lookup(slot) is .Some(x) {
-                    let shown = if slot == strigoi.S { song.word(x.to_u32()) } else { "$x" }
+                    let shown = if slot == strigoi.S {
+                        song.word(x.to_u32())
+                    } else if slot == strigoi.UNIT {
+                        if x == 1.0 { "c" } else { "r" }
+                    } else {
+                        "$x"
+                    }
                     parts.push("${strigoi.CONTROL_NAMES[slot]}=$shown")
                 }
             }
@@ -69,8 +75,9 @@ priv fn value_text(song: strigoi.Song, v: strigoi.Value) -> str {
     }
 }
 
-priv fn events(path: str, src: str, cycles: u64) -> str needs { std.sys.Stdio } fails { strigoi.Problem } {
+priv fn events(path: str, src: str, cycles: u64, place: Place) -> str needs { std.sys.Stdio, std.sys.Fs } fails { strigoi.Problem } {
     let song = strigoi.eval(src)?
+    look_in_folders(mut song, place)?
     let found = song.query(strigoi.Span { begin: strigoi.Time.int(0), end: strigoi.Time.int(cycles.to_i64()) })
     try { song.check()? } catch {
         strigoi.Problem { at, what } => {
@@ -123,10 +130,12 @@ priv fn read_request(args: Vec<str>) -> Request fails { Usage } {
 /// Longest render, in seconds of sound.
 priv const MAX_RENDER: f64 = 1800.0
 
-priv fn render(src: str, cycles: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { strigoi.Problem, Usage } {
-    let song = strigoi.load(src)?
+priv fn render(src: str, cycles: u64, place: Place) -> std.bytes.Bytes needs { std.sys.Stdio, std.sys.Fs }
+    fails { strigoi.Problem, Usage } {
+    let clips = strigoi.Clips.new()
+    let song = open(src, place, mut clips)?
     if cycles.to_f64() / song.cps > MAX_RENDER { fail Usage { what: "that would be over half an hour; use fewer --cycles" } }
-    let made = strigoi.record(move song, cycles)
+    let made = if song.files.len() == 0 { strigoi.record(move song, cycles) } else { strigoi.record_with(move song, cycles, move clips) }
     if made.trouble is .Some(what) {
         if made.too_dense { fail strigoi.Problem { at: 0, what: move what } }
         warn("strigoi: warning: $what")
@@ -153,10 +162,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let path = r.files[0].clone()
     try {
         let src = std.sys.Fs.read_text(path)?
+        let place = Place { dir: folder_of(path), home: std.os.env("HOME") ?? "" }
         match r.verb {
-            "events" => std.sys.Stdio.write_out(events(path, src, r.cycles ?? 1)?)?
-            "render" => std.sys.Fs.write(r.files[1], render(src, r.cycles ?? 16)?.into_vec())?
-            _ => live(path, find_players())?
+            "events" => std.sys.Stdio.write_out(events(path, src, r.cycles ?? 1, place)?)?
+            "render" => std.sys.Fs.write(r.files[1], render(src, r.cycles ?? 16, place)?.into_vec())?
+            _ => live(path, find_players(), place)?
         }
         0
     } catch {
