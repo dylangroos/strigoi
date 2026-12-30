@@ -1,0 +1,318 @@
+/// Samples: naming them, playing them and cutting them up.
+namespace strigoi
+
+/// A clip whose sound is its own place, from 0 to 1, so that a recording shows which part is heard.
+priv fn ruler(frames: u64) -> Clip {
+    let samples: Vec<f32> = []
+    for i in 0..frames {
+        let x = i.to_f32() / frames.to_f32()
+        samples.push(x)
+        samples.push(x)
+    }
+    Clip.new(48_000, move samples)
+}
+
+/// Plays `src` for one cycle of one second. `r` is a clip one second long.
+priv fn sampled(src: str) -> Vec<f32> fails { Problem } {
+    let song = eval("samples({ r: 'r.wav' }); setcps(1)\n$src")?
+    song.ready()?
+    let clips = Clips.new()
+    clips.add("r.wav", ruler(48_000))
+    let made = record_with(move song, 1, move clips)
+    assert made.trouble is .None
+    made.samples
+}
+
+/// Which part of the sample is heard at `at` seconds.
+priv fn place(samples: [f32], at: f64) -> f64 { samples[2 * (at * 48_000.0).to_u64()].to_f64() / 0.5 }
+
+priv fn near_to(x: f64, y: f64) -> bool { (x - y).abs() < 0.002 }
+
+test "a sample plays through at its own speed" {
+    let x = sampled("s(\"r\").gain(.5)")?
+    for at in [0.01f64, 0.25, 0.5, 0.75, 0.99] { assert near_to(place(x, at), at) }
+    let twice = sampled("s(\"r\").gain(.5).speed(2)")?
+    assert near_to(place(twice, 0.2), 0.4)
+    assert near_to(place(twice, 0.55), 0.0)
+}
+
+test "a sample at another rate keeps its pitch" {
+    let song = eval("samples({ r: 'r.wav' }); setcps(1); s(\"r\").gain(.5)")?
+    let clips = Clips.new()
+    let slow = ruler(22_050)
+    slow.rate = 22_050
+    clips.add("r.wav", move slow)
+    let x = record_with(move song, 1, move clips).samples
+    for at in [0.01f64, 0.5, 0.95] { assert near_to(place(x, at), at) }
+}
+
+test "begin, end and backwards" {
+    let part = sampled("s(\"r\").gain(.5).begin(.25).end(.5)")?
+    assert near_to(place(part, 0.1), 0.35)
+    assert near_to(place(part, 0.3), 0.0)
+    let back = sampled("s(\"r\").gain(.5).speed(-1).begin(.25).end(.5)")?
+    assert near_to(place(back, 0.1), 0.4)
+}
+
+test "a loop repeats for as long as its step" {
+    let x = sampled("s(\"r ~\").gain(.5).begin(.2).end(.3).loop(1)")?
+    assert near_to(place(x, 0.05), 0.25)
+    assert near_to(place(x, 0.35), 0.25)
+    assert near_to(place(x, 0.6), 0.0)
+    let back = sampled("s(\"r\").gain(.5).begin(.2).end(.3).loop(1).speed(-1)")?
+    assert near_to(place(back, 0.05), 0.25)
+    assert near_to(place(back, 0.35), 0.25)
+}
+
+test "slices play in the order of their numbers" {
+    let x = sampled("s(\"r\").gain(.5).slice(4, \"3 0 2 5\")")?
+    assert near_to(place(x, 0.1), 0.85)
+    assert near_to(place(x, 0.35), 0.1)
+    assert near_to(place(x, 0.6), 0.6)
+    // Past the last piece it starts again.
+    assert near_to(place(x, 0.85), 0.35)
+}
+
+test "splice fits each slice to its step" {
+    let x = sampled("s(\"r\").gain(.5).splice(4, \"0 1\")")?
+    // A quarter of the sample fills half a second, so it runs at half speed.
+    assert near_to(place(x, 0.2), 0.1)
+    assert near_to(place(x, 0.7), 0.35)
+    let own = sampled("s(\"r\").gain(.5).splice([0, .5, .6], \"1 2\")")?
+    assert near_to(place(own, 0.25), 0.55)
+    assert near_to(place(own, 0.75), 0.8)
+}
+
+test "fit and loopAt follow the tempo" {
+    let fitted = sampled("s(\"r*4\").gain(.5).fit()")?
+    assert near_to(place(fitted, 0.125), 0.5)
+    let long = sampled("s(\"r\").gain(.5).loopAt(2).chop(4)")?
+    assert near_to(place(long, 0.4), 0.2)
+    assert near_to(place(long, 0.95), 0.475)
+}
+
+test "sounds with the same cut number stop each other" {
+    let x = sampled("s(\"r ~ r ~\").gain(.5).cut(1)")?
+    assert near_to(place(x, 0.45), 0.45)
+    // The first one is gone soon after the second one starts.
+    assert near_to(place(x, 0.6), 0.1)
+    let both = sampled("s(\"r ~ r ~\").gain(.25)")?
+    assert near_to(place(both, 0.6), (0.6 + 0.1) / 2.0)
+}
+
+test "a note moves a sample from C2, or from its own pitch" {
+    assert near_to(place(sampled("s(\"r\").note(\"c3\").gain(.5)")?, 0.2), 0.4)
+    let song = eval("samples({ r: { c3: 'low.wav', c5: 'high.wav' } }); setcps(1); s(\"r\").note(\"<c4>\").gain(.5)")?
+    let clips = Clips.new()
+    clips.add("low.wav", ruler(48_000))
+    clips.add("high.wav", ruler(96_000))
+    let x = record_with(move song, 1, move clips).samples
+    assert near_to(place(x, 0.2), 0.4)
+}
+
+test "variations are picked by number and wrap round" {
+    let song = eval("samples({ r: ['a.wav', 'b.wav'] }); setcps(1); s(\"r:<3>\").gain(.5)")?
+    let clips = Clips.new()
+    clips.add("a.wav", ruler(48_000))
+    clips.add("b.wav", ruler(24_000))
+    assert near_to(place(record_with(move song, 1, move clips).samples, 0.2), 0.4)
+}
+
+test "samples are named in several ways" {
+    let s = eval("samples({ a: 'x.wav', 'b': [\"y.wav\", 'z.wav'], c: { eb2: 'c.wav' }, unused: 'u.wav' }, './kit')\ns(\"a b c\")")?
+    let shown: Vec<str> = []
+    for f in s.needed() { shown.push("${f.name} ${f.path} ${f.note ?? 0.0}") }
+    assert shown == ["a ./kit/x.wav 0.0", "b ./kit/y.wav 0.0", "b ./kit/z.wav 0.0", "c ./kit/c.wav 39.0"]
+    let folder = eval("samples('./kit'); s(\"a\")")?
+    assert folder.folders.len() == 1 && folder.folders[0].path == "./kit" && folder.folders[0].at == 9
+    // The last one to use a name wins.
+    let twice = eval("samples({ a: 'x.wav' }); samples({ a: 'y.wav' }); s(\"a\")")?
+    assert twice.needed().len() == 1 && twice.needed()[0].path == "y.wav"
+}
+
+test "file names become sound names" {
+    assert sample_name("Kick 01.wav") == "Kick_01"
+    assert sample_name("808.wav") == "s808"
+    assert sample_name("-808.wav") == "s-808" && sample_name("_.wav") == "s_"
+    assert sample_name("a.b.wav") == "a_b"
+    assert is_sample_file("x.WAV") && !is_sample_file("x.mp3") && !is_sample_file("._x.wav")
+}
+
+/// What is wrong with a song text.
+priv fn wrong(src: str) -> str {
+    try {
+        load(src)?
+        "nothing"
+    } catch { Problem { at, what } => "$at: $what" }
+}
+
+test "mistakes with samples are explained" {
+    assert wrong("samples('github:a/b')").contains("can't be fetched from the web")
+    assert wrong("samples({ a: 'https://x.y/a.wav' })").contains("can't be fetched from the web")
+    assert wrong("samples({ a: 'a.wav' }, 'https://x.y/')").contains("can't be fetched from the web")
+    assert wrong("samples(3)").contains("needs a folder")
+    assert wrong("samples({ a: 'a.wav'").contains("expected `}`")
+    assert wrong("samples({ a: 'a.wav' }); s(\"b\")").contains("no sound called `b`")
+    assert wrong("s(\"bd\").slice([.5, .2], \"0\")").contains("in order")
+    assert wrong("s(\"bd\").slice(0, \"0\")").contains("1 to 4096")
+    assert wrong("s(\"bd\").slice(4, \"0 x\")") == "20: `x` is not a note or a number"
+    assert wrong("s(\"bd\").unit(\"s\")").contains("takes `r` or `c`")
+    assert wrong("s(\"bd\").chop(0)").contains("1 to 1024")
+}
+
+test "a missing sample is reported and the rest plays" {
+    let song = eval("samples({ r: 'r.wav' }); s(\"r, bd\")")?
+    let made = record(move song, 1)
+    assert made.trouble == .Some("the sample `r` is not loaded")
+    let top: f32 = 0.0
+    for x in made.samples { top = std.f32.max(top, x.abs()) }
+    assert top > 0.1
+}
+
+test "clips nobody uses are forgotten" {
+    let e = Engine.new(Song.new())
+    e.clips.add("a.wav", ruler(100))
+    e.clips.add("b.wav", ruler(100))
+    e.swap(eval("samples({ a: 'a.wav' }); s(\"a\")")?)
+    e.forget_clips()
+    assert e.clips.has("a.wav") && !e.clips.has("b.wav") && !e.clips.has("")
+    e.clips.add("c.wav", ruler(100))
+    assert e.clips.has("a.wav") && e.clips.has("c.wav")
+}
+
+/// Plays `src` for one cycle of one second. `one` is a clip that is always at full level, and `left` is one with
+/// nothing on the right.
+priv fn steady_sound(src: str) -> Vec<f32> fails { Problem } {
+    let song = eval("samples({ one: 'one.wav', left: 'left.wav' }); setcps(1)\n$src")?
+    let clips = Clips.new()
+    clips.add("one.wav", Clip.new(48_000, Vec.filled(96_000, 1.0)))
+    let half: Vec<f32> = []
+    for i in 0..96_000 { half.push(if i % 2 == 0 { 1.0 } else { 0.0 }) }
+    clips.add("left.wav", Clip.new(48_000, move half))
+    record_with(move song, 1, move clips).samples
+}
+
+/// The biggest jump from one frame to the next on the left.
+priv fn biggest_jump(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 1..samples.len() / 2 { most = std.f32.max(most, (samples[2 * i] - samples[2 * i - 2]).abs()) }
+    most
+}
+
+test "a sample ends without a click, also when its pitch moves" {
+    for bend in ["", ".penv(12)", ".penv(-12)", ".vib(1).vibmod(2)", ".speed(-1)", ".cut(1)", ".clip(.5)"] {
+        assert biggest_jump(steady_sound("s(\"one ~\").gain(.5)$bend")?) < 0.03
+    }
+    // Filters ring on, so the fade has to come after them.
+    for effect in [".lpf(200)", ".hpf(100)", ".bpf(500)", ".coarse(8)", ".chop(4).lpf(300)"] {
+        let x = steady_sound("s(\"one ~\").gain(.5)$effect")?
+        let most: f32 = 0.0
+        for i in 200..x.len() / 2 { most = std.f32.max(most, (x[2 * i] - x[2 * i - 2]).abs()) }
+        assert most < 0.08
+    }
+    // Bent up it runs out early, and bent down it still reaches its end.
+    let up = sampled("s(\"r\").gain(.5).slice(4, \"0\").penv(12).pdecay(.2)")?
+    let down = sampled("s(\"r\").gain(.5).slice(4, \"0\").penv(-12).pdecay(.2)")?
+    for x in [up, down] {
+        let top: f64 = 0.0
+        for i in 0..x.len() { top = std.f64.max(top, x[i].to_f64() / 0.5) }
+        assert top > 0.245 && top <= 0.2501
+    }
+}
+
+test "clip stops a sample with its step" {
+    let x = sampled("s(\"r ~\").gain(.5).clip(.5)")?
+    assert near_to(place(x, 0.2), 0.2)
+    assert near_to(place(x, 0.3), 0.0)
+}
+
+test "a loop can have its own start and end" {
+    let x = sampled("s(\"r\").gain(.5).loop(1).loopBegin(.1).loopEnd(.3)")?
+    assert near_to(place(x, 0.25), 0.25)
+    assert near_to(place(x, 0.35), 0.15)
+}
+
+test "a cut stops at once, and leaves sounds that start together" {
+    let x = steady_sound("stack(s(\"one ~\").gain(.5).cut(1), s(\"~ bd\").gain(0).cut(1))")?
+    assert x[2 * 23_900] > 0.2 && x[2 * 24_400].abs() < 0.000001
+    let one = steady_sound("s(\"one\").gain(.25).cut(1)")?
+    let both = steady_sound("s(\"one, one\").gain(.25).cut(1)")?
+    assert near_to(both[24_000].to_f64(), 2.0 * one[24_000].to_f64())
+}
+
+test "both sides of a sample are kept, also by a filter" {
+    for more in ["", ".lpf(18000)", ".hpf(30).lpf(18000)"] {
+        let x = steady_sound("s(\"left\").gain(.5)$more")?
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        for i in 100..2000 {
+            l = std.f32.max(l, x[2 * i].abs())
+            r = std.f32.max(r, x[2 * i + 1].abs())
+        }
+        assert l > 0.2 && r < 0.001
+    }
+}
+
+test "stretching a sample leaves synths alone" {
+    let plain = sampled("note(\"a3\").s(\"sine\")")?
+    for more in [".loopAt(1)", ".fit()", ".splice(4, \"0\")"] {
+        assert sampled("note(\"a3\").s(\"sine\")$more")? == plain
+    }
+}
+
+test "a list of files for one note has variations" {
+    let song = eval("samples({ r: { c2: ['a.wav', 'b.wav'], c5: 'c.wav' } }); setcps(1); s(\"r:1\").gain(.5)")?
+    let clips = Clips.new()
+    clips.add("a.wav", ruler(48_000))
+    clips.add("b.wav", ruler(24_000))
+    clips.add("c.wav", ruler(12_000))
+    assert near_to(place(record_with(move song, 1, move clips).samples, 0.2), 0.4)
+}
+
+test "a slice number can be between two pieces" {
+    assert near_to(place(sampled("s(\"r\").gain(.5).slice(4, \"0.5\")")?, 0.1), 0.225)
+}
+
+test "nested chops give up at once" {
+    let song = eval("s(\"bd\").chop(1024).chop(1024).chop(1024)")?
+    assert song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense
+}
+
+test "broken numbers in a clip are silent" {
+    let c = Clip.new(48_000, [std.f32.NAN, 1.0, std.f32.INFINITY, 0.5])
+    assert c.samples == [0.0, 1.0, 0.0, 0.5]
+}
+
+test "neighbouring pieces join up" {
+    let plain = steady_sound("s(\"one\").gain(.5)")?
+    let cut = steady_sound("s(\"one\").gain(.5).chop(8)")?
+    for i in 200..47_000 { assert (plain[2 * i] - cut[2 * i]).abs() < 0.02 }
+}
+
+test "a recording waits for a sample with a quiet part" {
+    let samples: Vec<f32> = Vec.filled(2 * 5 * 48_000, 0.0)
+    for i in 0..9_600 { samples[samples.len() - 1 - i] = 0.5 }
+    let song = eval("samples({ r: 'r.wav' }); setcps(1); s(\"r\")")?
+    let clips = Clips.new()
+    clips.add("r.wav", Clip.new(48_000, move samples))
+    let made = record_with(move song, 1, move clips).samples
+    let top: f32 = 0.0
+    for i in 2 * 4 * 48_000..made.len() { top = std.f32.max(top, made[i].abs()) }
+    assert top > 0.1
+}
+
+test "a busy song takes voices from the oldest quiet samples" {
+    let e = Engine.new(Song.new())
+    e.clips.add("r.wav", Clip.new(48_000, Vec.filled(2 * 20 * 48_000, 0.0)))
+    e.swap(eval("samples({ r: 'r.wav' }); setcps(1); s(\"r*32\")")?)
+    let out: Vec<f32> = []
+    e.render(mut out, 5 * 48_000)
+    // The last hits are all still there.
+    let young: u64 = 0
+    for v in e.voices { if v.active && v.age < 48_000 { young += 1 } }
+    assert young >= 31
+}
+
+test "waiting for samples is allowed" {
+    assert wrong("await samples({ a: 'a.wav' }); s(\"a\")") == "nothing"
+}

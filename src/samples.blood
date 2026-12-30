@@ -1,0 +1,192 @@
+/// Sounds from files. A song names them with `samples(...)`, and whoever plays the song reads them:
+/// nothing here opens a file.
+///
+///   samples('./drums')                                  every WAV file in a folder
+///   samples({ amen: 'amen.wav', hats: ['a.wav', 'b.wav'] }, './loops')
+///   samples({ moog: { g2: 'moog-g2.wav', g3: 'moog-g3.wav' } })
+namespace strigoi
+
+/// A sound file a song names. A name with several files has one variation for each, as in `hats:1`.
+pub struct SampleFile {
+    pub name: str
+    /// As the song gives it.
+    pub path: str
+    /// The pitch in the file as a MIDI number, when the song says.
+    pub note: Option<f64> = .None
+    /// Where the song names it, in bytes.
+    pub at: u64 = 0
+}
+
+/// A folder of sound files a song names.
+pub struct SampleFolder {
+    pub path: str
+    pub at: u64 = 0
+}
+
+/// Most files one song may name.
+priv const MAX_FILES: u64 = 10_000
+
+/// The name a file or folder gets as a sound: `Kick 01.wav` is `Kick_01`, and `808.wav` is `s808`.
+pub fn sample_name(file: str) -> str {
+    let end = file.len()
+    let dot = end
+    for i in 0..end {
+        if file.byte(i) == '.' && i > 0 { dot = i }
+    }
+    let out = std.bytes.Bytes.new()
+    let digits = true
+    for i in 0..dot {
+        let c = file.byte(i)
+        let plain = is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c >= 128
+        if !is_digit(c) { digits = false }
+        out.push_byte(if plain { c } else { '_' })
+    }
+    let name = out.to_str() ?? "sample"
+    // `808` alone would be a number, and `-` and `_` mean other things at the start of a step.
+    if digits || name.starts_with("-") || name.starts_with("_") { "s$name" } else { name }
+}
+
+/// True for a file the player can read.
+pub fn is_sample_file(file: str) -> bool {
+    if file.starts_with(".") || file.len() < 5 { return false }
+    let end = file.len() - 4
+    let want = ".wav"
+    for i in 0..4 {
+        if std.text.ascii_lower(file.byte(end + i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+/// Adds the files found in the folder that the song names at `at`. As with `samples({ ... })`, the later of
+/// two places that use a name wins.
+pub fn Song.fill_folder(mut s: Song, at: u64, move files: Vec<SampleFile>) fails { Problem } {
+    let later: Set<str> = Set.new()
+    for f in s.files { if f.at > at { let _ = later.insert(f.name.clone()) } }
+    let fresh: Set<str> = Set.new()
+    for f in files { if !later.contains(f.name) { let _ = fresh.insert(f.name.clone()) } }
+    s.files.retain { f => !fresh.contains(f.name) }
+    if s.files.len() + files.len() > MAX_FILES { fail Problem { at, what: "this song names too many samples" } }
+    for f in files {
+        if fresh.contains(f.name) {
+            s.files.push(SampleFile { name: f.name.clone(), path: f.path.clone(), note: f.note, at: f.at })
+        }
+    }
+}
+
+/// True when the song has a file for the sound `name`.
+pub fn Song.has_sample(s: Song, name: str) -> bool {
+    for f in s.files {
+        if f.name == name { return true }
+    }
+    false
+}
+
+/// The files the song may play. Files it names and never uses are left out.
+pub fn Song.needed(s: Song) -> Vec<SampleFile> {
+    let used: Set<str> = Set.new()
+    for w in s.words { let _ = used.insert(w.clone()) }
+    let out: Vec<SampleFile> = []
+    for f in s.files {
+        if used.contains(f.name) {
+            out.push(SampleFile { name: f.name.clone(), path: f.path.clone(), note: f.note, at: f.at })
+        }
+    }
+    out
+}
+
+/// Sound read from a file: stereo frames, left and right in turn.
+pub struct Clip {
+    priv samples: Vec<f32>
+    priv rate: u32
+}
+
+pub fn Clip.new(rate: u32, move samples: Vec<f32>) -> Clip {
+    if samples.len() % 2 == 1 { samples.push(0.0) }
+    // One broken number would silence everything after it.
+    for i in 0..samples.len() { if !std.f32.is_finite(samples[i]) { samples[i] = 0.0 } }
+    Clip { samples: move samples, rate: std.num.clamp(rate, 1000, 768_000) }
+}
+
+/// Reads a WAV file: 8, 16, 24 or 32-bit, or 32-bit float.
+pub fn Clip.from_wav(bytes: [u8]) -> Clip fails { audio.Error } {
+    let sound = audio.decode_wav(bytes)?
+    Clip.new(sound.sample_rate, move sound.samples)
+}
+
+pub fn Clip.frames(c: Clip) -> u64 { c.samples.len() / 2 }
+
+/// The sound at a place between frames, on a curve through the four frames around it.
+priv fn clip_at(c: Clip, spot: f64) -> (f32, f32) {
+    let n = c.frames().to_i64()
+    let base = std.f64.floor(spot)
+    let k = base.to_i64()
+    if n == 0 || k < 0 || k >= n { return (0.0, 0.0) }
+    let t = (spot - base).to_f32()
+    let a = 2 * (if k > 0 { k - 1 } else { 0 }).to_u64()
+    let b = 2 * k.to_u64()
+    let d = 2 * std.num.min(k + 1, n - 1).to_u64()
+    let e = 2 * std.num.min(k + 2, n - 1).to_u64()
+    let s: [f32] = c.samples
+    (curve(s[a], s[b], s[d], s[e], t), curve(s[a + 1], s[b + 1], s[d + 1], s[e + 1], t))
+}
+
+@inline(always)
+priv fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let slope = 0.5 * (c - a)
+    let far = 0.5 * (d - b)
+    let gap = b - c
+    let cube = 2.0 * gap + slope + far
+    let square = 0.0 - 3.0 * gap - 2.0 * slope - far
+    ((cube * t + square) * t + slope) * t + b
+}
+
+/// The sound files an engine can play, by the path the song gives.
+pub struct Clips {
+    priv paths: Vec<str> = []
+    priv clips: Vec<Clip> = []
+}
+
+pub fn Clips.new() -> Clips { Clips {} }
+
+priv fn find_clip(c: Clips, path: str) -> Option<u64> {
+    for i in 0..c.paths.len() {
+        if c.paths[i] == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Clips.has(c: Clips, path: str) -> bool { path != "" && find_clip(c, path) is .Some(_) }
+
+/// Forgets the sound with this path, so that it is read again.
+pub fn Clips.drop(mut c: Clips, path: str) { if path != "" && find_clip(c, path) is .Some(i) { drop_clip(mut c, i) } }
+
+/// The same paths without their sounds, to ask `has` of.
+pub fn Clips.names(c: Clips) -> Clips {
+    let out = Clips {}
+    for p in c.paths { out.add(p, Clip { samples: [], rate: 48_000 }) }
+    out
+}
+
+/// Adds a sound, or puts it in the place of the one with the same path.
+pub fn Clips.add(mut c: Clips, path: str, move clip: Clip) {
+    if path == "" { return }
+    // An empty path marks a place that is free.
+    let i = find_clip(c, path) ?? find_clip(c, "") ?? c.paths.len()
+    if i < c.paths.len() {
+        c.paths[i] = path.clone()
+        c.clips[i] = move clip
+    } else {
+        c.paths.push(path.clone())
+        c.clips.push(move clip)
+    }
+}
+
+priv fn drop_clip(mut c: Clips, i: u64) {
+    c.paths[i] = ""
+    c.clips[i] = Clip { samples: [], rate: 48_000 }
+}
+
+/// How many frames the sound with this path has.
+pub fn Clips.frames(c: Clips, path: str) -> u64 {
+    if find_clip(c, path) is .Some(i) { c.clips[i].frames() } else { 0 }
+}

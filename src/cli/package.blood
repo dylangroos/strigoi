@@ -5,5 +5,5 @@ Package {
     entry: "strigoi_cli.main"
     caps: [.Fs, .Env, .Stdio, .Process, .Clock]
     test_caps: [.Fs, .Stdio, .Process, .Clock]
-    deps: [Dep { name: "strigoi", caps: [] }]
+    deps: [Dep { name: "strigoi", caps: [] }, Dep { name: "audio", source: .Blood, caps: [] }]
 }

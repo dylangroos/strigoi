@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**Samples**
+
+- `samples('./drums')` plays the WAV files in a folder, and `samples({ amen: 'amen.wav' }, './loops')` names them one by one. A name can have several files, or one for each of several notes. Paths start at the song's own folder. Files on the web can't be fetched yet.
+- `chop`, `striate`, `slice`, `splice`, `fit` and `loopAt` cut and stretch samples as in Strudel. `slice` and `splice` also take a list of places to cut, and a slice number past the last piece starts again at the first.
+- `begin`, `end`, `loop`, `loopBegin`, `loopEnd` and `unit` choose what part of a sample plays, and a negative `speed` plays it backwards.
+- `cut` makes sounds stop each other, samples or not, such as an open and a closed hi-hat.
+- `songs/chop.strigoi` cuts up a drum loop made with strigoi.
+
+**Library**
+
+- The library still opens no files. `Song.needed` lists the ones a song plays, `Clip.from_wav` reads the bytes of one, and `Engine.clips` and `record_with` take them.
+
 ## 0.2.2
 
 **Playing**
