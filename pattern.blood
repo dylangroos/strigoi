@@ -45,6 +45,8 @@ pub enum Join {
     Sub
     Mul
     Div
+    /// Writes the right value after the left one and a colon, as in `hh:3`.
+    Tail
 }
 
 /// Operations whose amount can itself be a pattern.
@@ -114,6 +116,10 @@ priv enum Node {
 
 /// Most nodes a song may hold.
 priv const MAX_NODES: u64 = 200_000
+/// Most steps in all sequences and stacks together.
+priv const MAX_STEPS: u64 = 500_000
+/// Most different words.
+priv const MAX_WORDS: u64 = 10_000
 /// Most work one query may do, so a typo such as `bd*999999` is reported and does not run forever.
 pub const QUERY_BUDGET: u64 = 200_000
 /// Most patterns inside patterns, low enough to fit a 1 MB stack, as in a browser.
@@ -122,6 +128,8 @@ priv const MAX_DEPTH: u64 = 96
 /// A song: its patterns, its words and its tempo.
 pub struct Song {
     priv nodes: Vec<Node>
+    /// How many patterns deep each node is, itself included.
+    priv depths: Vec<u64>
     priv steps: Vec<Step>
     priv words: Vec<str>
     priv seeds: u64 = 0
@@ -132,17 +140,52 @@ pub struct Song {
 }
 
 pub fn Song.new() -> Song {
-    Song { nodes: [Node.Silence], steps: [], words: [], root: Pat { id: 0 } }
+    Song { nodes: [Node.Silence], depths: [1], steps: [], words: [], root: Pat { id: 0 } }
 }
 
 priv fn Song.push(mut s: Song, node: Node) -> Pat {
     if s.nodes.len() >= MAX_NODES { return Pat { id: 0 } }
+    s.depths.push(s.depth_with(node))
     s.nodes.push(node)
     Pat { id: (s.nodes.len() - 1).to_u32() }
 }
 
 /// True when the song grew past its limit and later patterns were dropped.
-pub fn Song.is_full(s: Song) -> bool { s.nodes.len() >= MAX_NODES }
+pub fn Song.is_full(s: Song) -> bool { s.nodes.len() >= MAX_NODES || s.steps.len() >= MAX_STEPS }
+
+/// True when a query would give up on `pat` because it is patterns inside patterns too many times.
+priv fn is_too_deep(s: Song, pat: Pat) -> bool { s.depths[pat.id.to_u64()] > MAX_DEPTH }
+
+priv fn Song.depth_with(s: Song, node: Node) -> u64 {
+    let below: u64 = 0
+    let first: u64 = 0
+    let count: u64 = 0
+    let parts: Vec<Pat> = match node {
+        .Silence | .Atom { .. } | .Signal(_) => []
+        .Seq { first: at, count: n, .. } | .Stack { first: at, count: n } | .Choose { first: at, count: n, .. } => {
+            first = at
+            count = n
+            []
+        }
+        .Picked { index, first: at, count: n, .. } => {
+            first = at
+            count = n
+            [index]
+        }
+        .Warped { pat, amount, .. } => [pat, amount]
+        .Joined { left, right, .. } => [left, right]
+        .Struct { pat, gate } | .Mask { pat, gate } => [pat, gate]
+        .Euclid { pat, pulses, steps, turn } => [pat, pulses, steps, turn]
+        .Switch { hit, miss, .. } => [hit, miss]
+        .Rev(pat) | .Floor(pat) => [pat]
+        .Control { pat, .. } | .Zoom { pat, .. } | .Ribbon { pat, .. } => [pat]
+        .Scale { pat, name } => [pat, name]
+        .Arp { pat, index } => [pat, index]
+    }
+    for p in parts { below = std.num.max(below, s.depths[p.id.to_u64()]) }
+    for i in first..first + count { below = std.num.max(below, s.depths[s.steps[i].pat.id.to_u64()]) }
+    below + 1
+}
 
 pub fn Song.silence(s: Song) -> Pat { Pat { id: 0 } }
 
@@ -151,7 +194,11 @@ pub fn Song.word_id(mut s: Song, text: str) -> u32 {
         if s.words[i] == text { return i.to_u32() }
     }
     s.words.push(text.clone())
-    (s.words.len() - 1).to_u32()
+    let id = (s.words.len() - 1).to_u32()
+    // Also store the word before `:`, so a query can find `bd` from `bd:3`.
+    let colon = text.find(":") ?? 0
+    if colon > 0 { let _ = s.word_id(text[..colon].clone()) }
+    id
 }
 
 /// The text of a word id, or an empty string.
@@ -178,6 +225,7 @@ pub fn Song.signal(mut s: Song, wave: Wave) -> Pat { s.push(.Signal(wave)) }
 pub fn Song.weighted(mut s: Song, pats: [Pat], weights: [Time]) -> Pat {
     if pats.len() == 0 { return s.silence() }
     if pats.len() == 1 { return pats[0] }
+    if s.is_full() { return s.silence() }
     let first = s.steps.len()
     let at = Time {}
     for i in 0..pats.len() {
@@ -209,13 +257,14 @@ priv fn Song.push_steps(mut s: Song, pats: [Pat]) -> u64 {
 /// Everything at once.
 pub fn Song.stack(mut s: Song, pats: [Pat]) -> Pat {
     if pats.len() == 1 { return pats[0] }
+    if s.is_full() { return s.silence() }
     let first = s.push_steps(pats)
     s.push(.Stack { first, count: pats.len() })
 }
 
 /// A random choice each cycle; the same cycle always makes the same choice.
 pub fn Song.choose(mut s: Song, pats: [Pat]) -> Pat {
-    if pats.len() == 0 { return s.silence() }
+    if pats.len() == 0 || s.is_full() { return s.silence() }
     let first = s.push_steps(pats)
     let seed = s.next_seed()
     s.push(.Choose { first, count: pats.len(), seed })
@@ -275,6 +324,32 @@ pub fn Song.rev(mut s: Song, pat: Pat) -> Pat { s.push(.Rev(pat)) }
 /// Rounds plain numbers down.
 pub fn Song.floor(mut s: Song, pat: Pat) -> Pat { s.push(.Floor(pat)) }
 
+/// The text of every atom among the nodes `first..end`.
+priv fn texts_between(s: Song, first: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in first..end {
+        if s.nodes[i] is .Atom { value, .. } { out.push(plain_text(s, value)) }
+    }
+    out
+}
+
+/// Joins `pat` and `tail` as `a:b`. `left` and `right` are all the texts each can hold, and every
+/// pair is stored here, because a query cannot add words.
+priv fn join_tail(mut s: Song, pat: Pat, tail: Pat, left: [str], right: [str]) -> (Pat, Vec<str>) {
+    let both: Vec<str> = []
+    for a in left {
+        for b in right {
+            let whole = "$a:$b"
+            let _ = s.word_id(whole)
+            both.push(move whole)
+        }
+    }
+    (s.join(.Tail, pat, tail), move both)
+}
+
+/// How many nodes the song holds.
+priv fn node_count(s: Song) -> u64 { s.nodes.len() }
+
 /// Turns plain values into the sound control at `slot`.
 pub fn Song.control(mut s: Song, slot: u64, pat: Pat) -> Pat { s.push(.Control { pat, slot }) }
 
@@ -283,7 +358,7 @@ pub fn Song.scale(mut s: Song, pat: Pat, name: Pat) -> Pat { s.push(.Scale { pat
 
 /// Plays `pats[index]`.
 pub fn Song.pick(mut s: Song, how: Pick, wraps: bool, index: Pat, pats: [Pat]) -> Pat {
-    if pats.len() == 0 { return s.silence() }
+    if pats.len() == 0 || s.is_full() { return s.silence() }
     let first = s.push_steps(pats)
     s.push(.Picked { how, wraps, index, first, count: pats.len() })
 }
@@ -311,12 +386,13 @@ pub fn Song.ribbon(mut s: Song, pat: Pat, begin: Time, cycles: Time) -> Pat {
 }
 
 /// A query in progress.
-struct Run {
+priv struct Run {
     out: Vec<Hap>
     left: u64
     depth: u64 = 0
     bad_note: Option<u32> = .None
     bad_scale: Option<u32> = .None
+    bad_sound: Option<f64> = .None
 }
 
 /// What a query found.
@@ -327,6 +403,16 @@ pub struct Found {
     /// A word that was used as a note or scale and is not one.
     pub bad_note: Option<u32>
     pub bad_scale: Option<u32>
+    /// A number that was used as the name of a sound.
+    pub bad_sound: Option<f64>
+}
+
+/// What the query could not use, if anything.
+pub fn Song.complaint(s: Song, found: Found) -> Option<str> {
+    if found.bad_note is .Some(id) { return .Some("`${s.word(id)}` is not a note or a number") }
+    if found.bad_scale is .Some(id) { return .Some("`${s.word(id)}` is not a scale, like `C:minor`") }
+    if found.bad_sound is .Some(x) { return .Some("there is no sound called `$x`") }
+    .None
 }
 
 /// Every event of the playing pattern that touches `span`.
@@ -337,7 +423,7 @@ pub fn Song.query_within(s: Song, span: Span, budget: u64) -> Found {
     let run = Run { out: [], left: budget }
     query(s, s.root, span, mut run)
     let too_dense = run.left == 0
-    Found { haps: move run.out, too_dense, bad_note: run.bad_note, bad_scale: run.bad_scale }
+    Found { haps: move run.out, too_dense, bad_note: run.bad_note, bad_scale: run.bad_scale, bad_sound: run.bad_sound }
 }
 
 priv fn spend(mut run: Run) -> bool {
@@ -449,7 +535,7 @@ priv fn query_node(s: Song, node: Node, span: Span, mut run: Run) {
             for l in collect(s, left, span, mut run) {
                 for r in collect(s, right, l.extent(), mut run) {
                     if l.part.overlap(r.part) is .Some(part) {
-                        if join_values(op, l.value, r.value) is .Some(value) {
+                        if join_values(s, op, l.value, r.value, mut run) is .Some(value) {
                             emit(mut run, Hap { part, value, ..l })
                         }
                     }
@@ -803,11 +889,26 @@ priv fn join_nums(op: Join, a: f64, b: f64) -> f64 {
         .Sub => a - b
         .Mul => a * b
         .Div => if b == 0.0 { 0.0 } else { a / b }
+        .Tail => a
     }
 }
 
 /// Sounds merge control by control. A plain number moves a sound's note, or its `n` without one.
-priv fn join_values(op: Join, a: Value, b: Value) -> Option<Value> {
+priv fn join_values(s: Song, op: Join, a: Value, b: Value, mut run: Run) -> Option<Value> {
+    if op == .Tail {
+        // The parser stored every word this can make.
+        let whole = "${plain_text(s, a)}:${plain_text(s, b)}"
+        for i in 0..s.words.len() {
+            if s.words[i] == whole { return .Some(.Word(i.to_u32())) }
+        }
+        return .None
+    }
+    if op is .Add | .Sub | .Mul | .Div && (a is .Word(_) || b is .Word(_)) && !(b is .Sound(_)) {
+        // Arithmetic on note names works on their numbers.
+        let x = as_number(s, a, mut run)?
+        let y = as_number(s, b, mut run)?
+        return join_values(s, op, x, y, mut run)
+    }
     match (a, b) {
         (.Num(x), .Num(y)) => .Some(.Num(join_nums(op, x, y)))
         (.Sound(x), .Sound(y)) => {
@@ -816,6 +917,7 @@ priv fn join_values(op: Join, a: Value, b: Value) -> Option<Value> {
                 if y.lookup(slot) is .Some(v) {
                     let whole_value = (slot == S && op != .Fill) || !x.has(slot)
                     out.put(slot, if whole_value { v } else { join_nums(op, x.value_or(slot, 0.0), v) })
+                    if slot == NOTE && op is .Set | .Fill { out.pitched = if whole_value && !(op == .Fill && x.has(slot)) { y.pitched } else { x.pitched } }
                 }
             }
             .Some(.Sound(out))
@@ -831,35 +933,65 @@ priv fn join_values(op: Join, a: Value, b: Value) -> Option<Value> {
     }
 }
 
+priv fn plain_text(s: Song, v: Value) -> str {
+    match v {
+        .Num(x) => "$x"
+        .Word(id) => s.word(id)
+        .Sound(_) => ""
+    }
+}
+
+/// A number, or for `note` also a note name.
+priv fn number_in(text: str, slot: u64) -> Option<f64> {
+    let x = read_number(text) catch {
+        std.Malformed { .. } => return if slot == NOTE { parse_note(text) } else { .None }
+    }
+    .Some(x)
+}
+
+priv fn is_number(text: str) -> bool {
+    let _ = read_number(text) catch { std.Malformed { .. } => return false }
+    true
+}
+
+/// Note names become their numbers, and other values stay as they are.
+priv fn as_number(s: Song, v: Value, mut run: Run) -> Option<Value> {
+    let .Word(id) = v else { return .Some(v) }
+    if parse_note(s.words[id.to_u64()]) is .Some(midi) { return .Some(.Num(midi)) }
+    run.bad_note = .Some(id)
+    .None
+}
+
 priv fn to_control(s: Song, slot: u64, v: Value, mut run: Run) -> Option<Value> {
     let c = Controls {}
     match v {
         .Sound(_) => return .Some(v)
-        .Num(x) => c.put(slot, x)
-        .Word(id) => {
-            let text = s.words[id.to_u64()]
+        .Num(x) => {
             if slot == S {
-                // `bd:3` is sound `bd`, variation 3. The base word was added when it was parsed.
-                let colon = text.find(":") ?? text.len()
-                for i in 0..s.words.len() {
-                    if s.words[i] == text[..colon] { c.put(S, i.to_f64()) }
-                }
-                // A third part is the gain, as in `hh:4:0.2`.
-                if colon < text.len() {
-                    let k: u64 = 0
-                    let extra = text[colon + 1..].clone()
-                    for piece in extra.split(":") {
-                        let x = read_number(piece) ?? 0.0
-                        if k == 0 { c.put(N, x) }
-                        if k == 1 { c.put(GAIN, x) }
-                        k += 1
+                run.bad_sound = .Some(x)
+                return .None
+            }
+            c.put(slot, x)
+        }
+        .Word(id) => {
+            // `bd:3` is sound `bd`, variation 3, and `800:10` can set a filter and its resonance.
+            let text = s.words[id.to_u64()].clone()
+            let k: u64 = 0
+            for piece in text.split(":") {
+                if companion(slot, k) is .Some(target) {
+                    if target == S {
+                        for i in 0..s.words.len() {
+                            if s.words[i] == piece { c.put(S, i.to_f64()) }
+                        }
+                    } else if number_in(piece, target) is .Some(x) {
+                        c.put(target, x)
+                        if target == NOTE { c.pitched = !is_number(piece) }
+                    } else {
+                        run.bad_note = .Some(id)
+                        return .None
                     }
                 }
-            } else if slot == NOTE && parse_note(text) is .Some(midi) {
-                c.put(NOTE, midi)
-            } else {
-                run.bad_note = .Some(id)
-                return .None
+                k += 1
             }
         }
     }
@@ -872,12 +1004,19 @@ priv fn on_scale(s: Song, name: u32, v: Value) -> Option<Value> {
         .Num(x) => .Some(.Num(scale_note(scale, x)?))
         .Sound(c) => {
             let out = c
-            if c.lookup(N) is .Some(x) {
-                out.unset(N)
-                out.put(NOTE, scale_note(scale, x)?)
+            // Numbers count steps of the scale, and pitches such as `c4` move to the nearest one.
+            let note = if c.lookup(NOTE) is .Some(x) {
+                if c.pitched { nearest_note(scale, x)? } else { scale_note(scale, x)? }
+            } else if c.lookup(N) is .Some(x) {
+                scale_note(scale, x)?
+            } else {
+                return .Some(v)
             }
+            out.unset(N)
+            out.put(NOTE, note)
+            out.pitched = true
             .Some(.Sound(out))
         }
-        .Word(_) => .Some(v)
+        .Word(id) => if parse_note(s.words[id.to_u64()]) is .Some(x) { .Some(.Num(nearest_note(scale, x)?)) } else { .Some(v) }
     }
 }

@@ -19,7 +19,7 @@ pub struct Problem {
 priv const MAX_NESTING: u64 = 48
 priv const MAX_REPEAT: u64 = 1024
 
-struct Mini {
+priv struct Mini {
     /// The whole song text, so problems and highlights point into the real file.
     src: str
     at: u64
@@ -28,7 +28,7 @@ struct Mini {
 }
 
 /// Weighted steps being gathered for one sequence.
-struct Row {
+priv struct Row {
     pats: Vec<Pat>
     weights: Vec<Time>
     /// How many times each step repeats inside its own width.
@@ -100,7 +100,7 @@ priv fn is_word_byte(c: u8) -> bool {
 
 /// How a bracket plays its rows.
 @derive(Copy, Eq)
-enum Pace {
+priv enum Pace {
     /// The row fills one cycle.
     Cycle
     /// One step per cycle: `<a b c>`.
@@ -252,7 +252,11 @@ pub fn Song.constant_word(s: Song, pat: Pat) -> Option<str> {
 priv fn parse_step(mut m: Mini, mut s: Song, mut row: Row) fails { Problem } {
     m.skip_space()
     let from = m.at
+    let nodes = node_count(s)
     let first = parse_atom(mut m, mut s)?
+    let nodes_end = node_count(s)
+    // Every text the step can hold, once a `:` needs them.
+    let texts: Option<Vec<str>> = .None
     let pat = parse_range(mut m, mut s, first, from)?
     let mine = row.pats.len()
     row.pats.push(pat)
@@ -302,6 +306,20 @@ priv fn parse_step(mut m: Mini, mut s: Song, mut row: Row) fails { Problem } {
                 let width = Time.from_f64(if is_digit(m.peek()) || m.peek() == '.' { parse_number(mut m)? } else { bare })
                 if width.num <= 0 { fail Problem { at, what: "a step's width must be above zero" } }
                 row.weights[mine] = row.weights[mine].add(width).sub(Time.int(1))
+            }
+            ':' => {
+                // `hh:<0 1>` takes its number from a pattern.
+                m.at += 1
+                let since = node_count(s)
+                let tail = parse_atom(mut m, mut s)?
+                let left = texts ?? texts_between(s, nodes, nodes_end)
+                let right = texts_between(s, since, node_count(s))
+                if left.len() * right.len() > 256 || s.words.len() > MAX_WORDS {
+                    fail Problem { at, what: "there are too many choices around this `:`" }
+                }
+                let (joined, both) = join_tail(mut s, pat, tail, left, right)
+                pat = joined
+                texts = .Some(both)
             }
             '?' => {
                 m.at += 1
@@ -385,6 +403,8 @@ priv fn parse_atom(mut m: Mini, mut s: Song) -> Pat fails { Problem } {
     while is_word_byte(m.peek()) {
         // `0..3` is a range, not the word `0..3`.
         if m.peek() == '.' && m.byte_after(1) == '.' { break }
+        // In `hh:<0 1>` the colon joins two patterns.
+        if m.peek() == ':' && (m.byte_after(1) is '<' | '[' | '{') { break }
         m.at += 1
     }
     if m.at == from {
@@ -399,12 +419,7 @@ priv fn parse_atom(mut m: Mini, mut s: Song) -> Pat fails { Problem } {
     if text == "-" { return s.silence() }
     let value: Value = match try read_number(text) {
         .Ok(x) => .Num(x)
-        .Err(_) => {
-            // Also store the word before `:`, so `bd:3` can find `bd` without changing the song.
-            let colon = text.find(":") ?? 0
-            if colon > 0 { let _ = s.word_id(text[..colon].clone()) }
-            .Word(s.word_id(text))
-        }
+        .Err(_) => .Word(s.word_id(text))
     }
     s.atom(value, from, m.at)
 }

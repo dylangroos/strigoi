@@ -1,0 +1,104 @@
+/// Finds mistakes in a song before it plays, so that a misspelled word never replaces good music.
+namespace strigoi
+
+/// What the words in a pattern have to be.
+@derive(Copy, Eq)
+priv enum Need {
+    Anything
+    /// Values of the control in this slot.
+    Slot(u64)
+    /// Notes, or numbers.
+    Note
+    ScaleName
+}
+
+/// Runs a song text like `eval`, and refuses a song that could not be played as it is written.
+pub fn load(src: str) -> Song fails { Problem } {
+    let song = eval(src)?
+    song.check()?
+    if song.query(Span { begin: Time.int(0), end: Time.int(1) }).too_dense {
+        fail Problem { at: 0, what: "this song has too many events at once" }
+    }
+    song
+}
+
+/// Fails at the first sound, note, number or scale that does not exist.
+pub fn Song.check(s: Song) fails { Problem } {
+    let seen: Set<(u32, u64)> = Set.new()
+    check_pat(s, s.root, .Anything, mut seen)?
+}
+
+/// True when `node` holds sounds, and not plain numbers or words.
+priv fn holds_sounds(s: Song, node: Pat) -> bool {
+    match s.nodes[node.id.to_u64()] {
+        .Control { .. } => true
+        .Joined { left, right, .. } => holds_sounds(s, left) || holds_sounds(s, right)
+        .Warped { pat, .. } | .Struct { pat, .. } | .Mask { pat, .. } | .Euclid { pat, .. } | .Scale { pat, .. }
+            | .Arp { pat, .. } | .Zoom { pat, .. } | .Ribbon { pat, .. } => holds_sounds(s, pat)
+        .Rev(pat) | .Floor(pat) => holds_sounds(s, pat)
+        .Switch { hit, .. } => holds_sounds(s, hit)
+        .Seq { first, .. } | .Stack { first, .. } | .Choose { first, .. } | .Picked { first, .. } =>
+            first < s.steps.len() && holds_sounds(s, s.steps[first].pat)
+        _ => false
+    }
+}
+
+priv fn check_pat(s: Song, node: Pat, need: Need, mut seen: Set<(u32, u64)>) fails { Problem } {
+    let code: u64 = match need {
+        .Slot(slot) => slot
+        .Note => 100
+        .ScaleName => 101
+        .Anything => 102
+    }
+    if !seen.insert((node.id, code)) { return }
+    match s.nodes[node.id.to_u64()] {
+        .Silence | .Signal(_) => ()
+        .Atom { value, from, .. } => {
+            if misfit(s, value, need) is .Some(what) { fail Problem { at: from.to_u64(), what: move what } }
+        }
+        .Seq { first, count, .. } | .Stack { first, count } | .Choose { first, count, .. }
+            | .Picked { first, count, .. } => {
+            for i in first..first + count { check_pat(s, s.steps[i].pat, need, mut seen)? }
+        }
+        .Joined { op: .Tail, left, .. } => {
+            // Only a sound's name can be told apart from what follows the colon.
+            check_pat(s, left, if need == .Slot(S) { need } else { .Anything }, mut seen)?
+        }
+        .Joined { op, left, right } => {
+            let numbers = op is .Add | .Sub | .Mul | .Div && need is .Slot(_) && !holds_sounds(s, right)
+            check_pat(s, left, if numbers { .Note } else { need }, mut seen)?
+            check_pat(s, right, if numbers { .Note } else { need }, mut seen)?
+        }
+        .Switch { hit, miss, .. } => {
+            check_pat(s, hit, need, mut seen)?
+            check_pat(s, miss, need, mut seen)?
+        }
+        .Control { pat, slot } => check_pat(s, pat, .Slot(slot), mut seen)?
+        .Scale { pat, name } => {
+            check_pat(s, name, .ScaleName, mut seen)?
+            check_pat(s, pat, if need is .Slot(_) { .Note } else { need }, mut seen)?
+        }
+        .Warped { pat, .. } | .Struct { pat, .. } | .Mask { pat, .. } | .Euclid { pat, .. } | .Arp { pat, .. }
+            | .Zoom { pat, .. } | .Ribbon { pat, .. } => check_pat(s, pat, need, mut seen)?
+        .Rev(pat) | .Floor(pat) => check_pat(s, pat, need, mut seen)?
+    }
+}
+
+/// What is wrong with `value`, if it is not what is needed.
+priv fn misfit(s: Song, value: Value, need: Need) -> Option<str> {
+    let text = plain_text(s, value)
+    match need {
+        .Anything => .None
+        .Note => if value is .Word(_) && parse_note(text) is .None { .Some("`$text` is not a note or a number") } else { .None }
+        .ScaleName => if read_scale(text) is .None { .Some("`$text` is not a scale, like `C:minor`") } else { .None }
+        .Slot(slot) => {
+            let run = Run { out: [], left: 1 }
+            if to_control(s, slot, value, mut run) is .Some(.Sound(c)) {
+                if slot != S || c.lookup(S) is .None { return .None }
+                let name = s.word(c.value_or(S, 0.0).to_u32())
+                return if is_sound(name) { .None } else { .Some("there is no sound called `$name`") }
+            }
+            .Some(if slot == S { "there is no sound called `$text`" } else { "`$text` is not a note or a number" })
+        }
+    }
+}

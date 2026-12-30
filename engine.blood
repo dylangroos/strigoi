@@ -121,6 +121,9 @@ priv struct Voice {
     coarse: u32 = 1
     kept_l: f32 = 0.0
     kept_r: f32 = 0.0
+    /// The last frame this voice made.
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
     orbit: u64 = 1
     distort: f32 = 0.0
     crush: f32 = 0.0
@@ -132,11 +135,19 @@ priv struct Voice {
     metal_b: audio.PolyBlepOsc = audio.PolyBlepOsc {}
     drum: DrumShape = DrumShape {}
     drum_hz: f32 = 0.0
+    /// How far the clashing waves of a metal sound are tuned from their usual pitch.
+    metal_tune: f32 = 1.0
     noise_env: f32 = 0.0
     tone_env: f32 = 0.0
     low: audio.CytomicSvf = audio.CytomicSvf {}
     high: audio.CytomicSvf = audio.CytomicSvf {}
     band: audio.CytomicSvf = audio.CytomicSvf {}
+    /// The same filters for the right side, used when the two sides differ.
+    low_r: audio.CytomicSvf = audio.CytomicSvf {}
+    high_r: audio.CytomicSvf = audio.CytomicSvf {}
+    band_r: audio.CytomicSvf = audio.CytomicSvf {}
+    /// Keeps the band filter's loudest pitch at the same level however narrow it is.
+    band_level: f32 = 1.0
     hiss: audio.CytomicSvf = audio.CytomicSvf {}
 }
 
@@ -164,6 +175,31 @@ priv struct Duck {
     level: f32 = 1.0
 }
 
+priv const ECHO_FRAMES: u64 = 65_536
+
+/// A delay whose repeats cross from side to side and get a little duller each time.
+priv struct Echo {
+    left: Vec<f32>
+    right: Vec<f32>
+    at: u64 = 0
+    /// Frames between repeats.
+    wait: u64 = 12_000
+    feedback: f32 = 0.5
+    dull_l: f32 = 0.0
+    dull_r: f32 = 0.0
+}
+
+priv fn Echo.step(mut d: Echo, l: f32, r: f32) -> (f32, f32) {
+    let from = (d.at + ECHO_FRAMES - d.wait) % ECHO_FRAMES
+    // A gentle treble cut at about 5 kHz. Bass passes.
+    d.dull_l += 0.48 * (d.left[from] - d.dull_l) + 1.0e-20
+    d.dull_r += 0.48 * (d.right[from] - d.dull_r) + 1.0e-20
+    d.left[d.at] = audio.tanh7(audio.clamp_f32(0.5 * (l + r) + d.dull_r * d.feedback, -4.0, 4.0))
+    d.right[d.at] = audio.tanh7(audio.clamp_f32(0.25 * r + d.dull_l * (0.72 + 0.2 * d.feedback), -4.0, 4.0))
+    d.at = (d.at + 1) % ECHO_FRAMES
+    (d.dull_l, d.dull_r)
+}
+
 /// A step of the song text that sounds from `begin` until `end`, in output frames.
 @derive(Copy)
 pub struct Glow {
@@ -180,7 +216,7 @@ pub struct Engine {
     saws: Vec<audio.UnisonSupersaw>
     plucks: Vec<audio.PluckVoice>
     reverb: audio.HouseholderFdnReverb
-    echo: audio.PingPongDelay
+    echo: Echo
     /// Frames made so far.
     pub frames: u64 = 0
     /// Where the song was, in cycles, when `tempo_frame` was made. The tempo holds since then.
@@ -189,6 +225,9 @@ pub struct Engine {
     edge: Time = Time {}
     started: u64 = 0
     room_size: f64 = 2.0
+    /// What cut voices last sounded like, fading to nothing.
+    cut_l: f32 = 0.0
+    cut_r: f32 = 0.0
     ducks: [Duck; 16] = [Duck {}; 16]
     /// Set when the song is too dense to keep up with. It stays silent until the next version.
     halted: bool = false
@@ -200,7 +239,11 @@ pub struct Engine {
     pub trouble: Option<str> = .None
 }
 
+/// A tempo the engine can keep: a stopped or broken one becomes the usual one.
+priv fn steady(cps: f64) -> f64 { if cps >= 0.001 { std.f64.min(cps, 20.0) } else { 0.5 } }
+
 pub fn Engine.new(move song: Song) -> Engine {
+    song.cps = steady(song.cps)
     let saws: Vec<audio.UnisonSupersaw> = []
     for i in 0..VOICES { saws.push(audio.UnisonSupersaw.new(i + 1)) }
     Engine {
@@ -209,7 +252,7 @@ pub fn Engine.new(move song: Song) -> Engine {
         saws: move saws
         plucks: audio.new_pluck_pool(VOICES)
         reverb: audio.HouseholderFdnReverb.new(2.0, 12.0, 0.45)
-        echo: audio.PingPongDelay.new(250.0, 0.5)
+        echo: Echo { left: Vec.filled(ECHO_FRAMES, 0.0), right: Vec.filled(ECHO_FRAMES, 0.0) }
     }
 }
 
@@ -225,6 +268,7 @@ pub fn Engine.swap(mut e: Engine, move song: Song) {
     e.tempo_cycle = e.cycle()
     e.tempo_frame = e.frames
     e.song = move song
+    e.song.cps = steady(e.song.cps)
     e.trouble = .None
     e.halted = false
     e.glows.clear()
@@ -264,8 +308,7 @@ priv fn Engine.start_events(mut e: Engine, count: u64) {
         e.complain("this song has too many events at once, so it is stopped")
         return
     }
-    if found.bad_note is .Some(id) { e.complain("`${e.song.word(id)}` is not a note") }
-    if found.bad_scale is .Some(id) { e.complain("`${e.song.word(id)}` is not a scale, like `C:minor`") }
+    if e.song.complaint(found) is .Some(what) { e.complain(move what) }
     for h in found.haps {
         if !h.starts() { continue }
         let whole = h.extent()
@@ -289,14 +332,32 @@ priv fn Engine.complain(mut e: Engine, move what: str) {
     if e.trouble is .None { e.trouble = .Some(move what) }
 }
 
-/// A free voice, or else the one that has played longest.
-priv fn Engine.pick_voice(e: Engine) -> u64 {
-    let oldest: u64 = 0
+/// A free voice, or else the quietest one, faded so that it does not click.
+priv fn Engine.pick_voice(mut e: Engine) -> u64 {
+    let quietest: u64 = 0
+    let least = std.f32.INFINITY
     for i in 0..VOICES {
         if !e.voices[i].active { return i }
-        if e.voices[i].age > e.voices[oldest].age { oldest = i }
+        let level = e.voices[i].loudness()
+        if level < least {
+            quietest = i
+            least = level
+        }
     }
-    oldest
+    e.cut_l += e.voices[quietest].last_l
+    e.cut_r += e.voices[quietest].last_r
+    quietest
+}
+
+/// How much a voice would be missed. A note that is still held counts at the level it is heading for.
+priv fn Voice.loudness(v: Voice) -> f32 {
+    let now = if v.source == .Drum {
+        std.f32.max(v.tone_env * v.drum.tone, v.noise_env * (v.drum.noise + v.drum.metal))
+    } else {
+        let level = v.envelope() ?? 0.0
+        if v.age < v.hold { std.f32.max(level, if v.age.to_f32() < v.attack * RATE_F { 1.0 } else { v.sustain }) } else { level }
+    }
+    now * v.level
 }
 
 priv fn midi_hz(note: f64) -> f64 { 440.0 * std.f64.exp2((note - 69.0) / 12.0) }
@@ -395,6 +456,7 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
             ..shape
         }
         v.drum_hz = v.drum.hz + v.drum.drop_hz
+        v.metal_tune = tune
         v.tone_env = 1.0
         v.noise_env = 1.0
         v.hiss.set_params(v.drum.noise_hz * (0.7 + 0.3 * tune), 0.8)
@@ -404,8 +466,16 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         e.plucks[slot].reset()
         e.plucks[slot].trigger(v.hz, 0.9, 0.0, 0.25, 0.18, 0.62, 0.0, e.started)
     }
-    if v.hpf is .Some(cut) { v.high.set_params(cut, bounded(c, HPQ, 0.7, 0.5, 40.0)) }
-    if v.bpf is .Some(cut) { v.band.set_params(cut, bounded(c, BPQ, 1.0, 0.5, 40.0)) }
+    if v.hpf is .Some(cut) {
+        v.high.set_params(cut, bounded(c, HPQ, 0.7, 0.5, 40.0))
+        v.high_r = v.high
+    }
+    if v.bpf is .Some(cut) {
+        let q = bounded(c, BPQ, 1.0, 0.5, 40.0)
+        v.band.set_params(cut, q)
+        v.band_r = v.band
+        v.band_level = 1.0 / q
+    }
     e.voices[slot] = v
 
     if c.has(DUCKORBIT) {
@@ -421,7 +491,8 @@ priv fn Engine.start(mut e: Engine, c: Controls, wait: u64, seconds: f64) {
         e.reverb.set_params(bounded(c, SIZE, 2.0, 0.1, 12.0), 12.0, 0.45)
     }
     if c.has(DELAY) {
-        e.echo.set_params(bounded(c, DELAYTIME, 0.25, 0.02, 1.3) * 1000.0, bounded(c, DELAYFEEDBACK, 0.5, 0.0, 0.82))
+        e.echo.wait = (bounded(c, DELAYTIME, 0.25, 0.02, 1.3) * RATE_F).to_u64()
+        e.echo.feedback = bounded(c, DELAYFEEDBACK, 0.5, 0.0, 0.82)
     }
 }
 
@@ -522,8 +593,8 @@ priv fn Voice.step_drum(mut v: Voice) -> Option<f32> {
     let raw: f32 = 0.0
     if d.noise > 0.0 { raw += d.noise * audio.rng_bipolar(mut v.seed) }
     if d.metal > 0.0 {
-        let a = v.metal_a.step(.Pulse, 540.0 * v.speed, 0.5)
-        let b = v.metal_b.step(.Pulse, 800.0 * v.speed, 0.5)
+        let a = v.metal_a.step(.Pulse, 540.0 * v.metal_tune, 0.5)
+        let b = v.metal_b.step(.Pulse, 800.0 * v.metal_tune, 0.5)
         raw += d.metal * 0.5 * (a + b * a)
     }
     let env = v.noise_env
@@ -609,7 +680,8 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
             l += hiss
             r += hiss
         }
-        // Filters run on one channel: only the supersaw is stereo, and it folds down when filtered.
+        // Only the supersaw has two different sides. Everything else needs one filter for both.
+        let wide = v.source == .Supersaw
         if v.lpf is .Some(cut) {
             if v.age % CONTROL_EVERY == 0 {
                 let open = if v.lp_shape is .Some(shape) {
@@ -618,18 +690,20 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
                     fade(v.decay * 0.6 + 0.04, v.age.to_f32())
                 }
                 let sweep = v.lpenv * open
-                v.low.set_params(audio.clamp_f32(cut * audio.fast_exp2(sweep), 20.0, 20_000.0), v.lpq)
+                let hz = audio.clamp_f32(cut * audio.fast_exp2(sweep), 20.0, 20_000.0)
+                v.low.set_params(hz, v.lpq)
+                if wide { v.low_r.set_params(hz, v.lpq) }
             }
-            l = v.low.step(.LowPass, 0.5 * (l + r))
-            r = l
+            l = v.low.step(.LowPass, l)
+            r = if wide { v.low_r.step(.LowPass, r) } else { l }
         }
         if v.hpf is .Some(_) {
-            l = v.high.step(.HighPass, 0.5 * (l + r))
-            r = l
+            l = v.high.step(.HighPass, l)
+            r = if wide { v.high_r.step(.HighPass, r) } else { l }
         }
         if v.bpf is .Some(_) {
-            l = v.band.step(.BandPass, 0.5 * (l + r))
-            r = l
+            l = v.band_level * v.band.step(.BandPass, l)
+            r = if wide { v.band_level * v.band_r.step(.BandPass, r) } else { l }
         }
         if v.coarse > 1 {
             if v.age % v.coarse == 0 {
@@ -657,6 +731,8 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
         }
         l *= amp * v.left
         r *= amp * v.right
+        v.last_l = l
+        v.last_r = r
         dry_l += l
         dry_r += r
         room_l += l * v.room
@@ -666,6 +742,10 @@ priv fn Engine.mix(mut e: Engine, mut out: Vec<f32>, i: u64) {
         v.age += 1
         e.voices[k] = v
     }
+    dry_l += e.cut_l
+    dry_r += e.cut_r
+    e.cut_l = if e.cut_l.abs() < 0.00001 { 0.0 } else { e.cut_l * 0.985 }
+    e.cut_r = if e.cut_r.abs() < 0.00001 { 0.0 } else { e.cut_r * 0.985 }
     let (el, er) = e.echo.step(echo_l, echo_r)
     let (rl, rr) = e.reverb.step(room_l + el * 0.15, room_r + er * 0.15, false)
     out.push(limit(dry_l + el + rl))
@@ -718,14 +798,26 @@ pub fn wav_header(size: u32) -> std.bytes.Bytes {
 pub struct Recording {
     pub samples: Vec<f32>
     pub trouble: Option<str>
+    /// The song had too many events at once, so it stopped early.
+    pub too_dense: bool
 }
 
-/// Plays `cycles` cycles from the start, then two seconds while the last notes ring out.
+/// Longest wait for the last notes to ring out, in frames.
+priv const LONGEST_TAIL: u64 = 20 * RATE
+
+/// Plays `cycles` cycles from the start, then at least two seconds while the last notes ring out.
 pub fn record(move song: Song, cycles: u64) -> Recording {
-    let frames = (cycles.to_f64() / song.cps * RATE.to_f64()).to_u64()
-    let out: Vec<f32> = Vec.with_capacity((frames + 2 * RATE) * 2)
+    let frames = (cycles.to_f64() / steady(song.cps) * RATE.to_f64()).to_u64() + 2 * RATE
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
     let e = Engine.new(move song)
     e.stop = .Some(Time.int(cycles.to_i64()))
-    e.render(mut out, frames + 2 * RATE)
-    Recording { samples: move out, trouble: e.trouble.clone() }
+    e.render(mut out, frames)
+    let piece = RATE / 4
+    while e.frames < frames + LONGEST_TAIL {
+        let top: f32 = 0.0
+        for i in out.len() - 2 * piece..out.len() { top = std.f32.max(top, out[i].abs()) }
+        if top < 0.0005 { break }
+        e.render(mut out, piece)
+    }
+    Recording { samples: move out, trouble: e.trouble.clone(), too_dense: e.halted }
 }

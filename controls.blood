@@ -111,14 +111,37 @@ pub fn control_slot(name: str) -> Option<u64> {
     .None
 }
 
+/// The control that value number `k` of `800:10:4` sets when it is given to `slot`.
+pub fn companion(slot: u64, k: u64) -> Option<u64> {
+    let all: Vec<u64> = match slot {
+        S => [S, N, GAIN]
+        NOTE => [NOTE, N]
+        LPF => [LPF, LPQ, LPENV]
+        HPF => [HPF, HPQ]
+        BPF => [BPF, BPQ]
+        ROOM => [ROOM, SIZE]
+        DELAY => [DELAY, DELAYTIME, DELAYFEEDBACK]
+        VIB => [VIB, VIBMOD]
+        VIBMOD => [VIBMOD, VIB]
+        FM => [FM, FMH]
+        FMH => [FMH, FM]
+        TREMOLO => [TREMOLO, TREMOLODEPTH]
+        TREMOLOSYNC => [TREMOLOSYNC, TREMOLODEPTH]
+        _ => [slot]
+    }
+    if k < all.len() { .Some(all[k]) } else { .None }
+}
+
 /// A set of control values; unset controls stay absent so the engine can use its defaults.
 @derive(Copy, Eq)
 pub struct Controls {
     priv set: u64 = 0
     priv values: [f64; 51] = [0.0; 51]
+    /// The note is a pitch, such as `c4`, and not a plain number that `scale` can count with.
+    priv pitched: bool = false
 }
 
-pub fn Controls.has(c: Controls, slot: u64) -> bool { (c.set >> slot) & 1 == 1 }
+pub fn Controls.has(c: Controls, slot: u64) -> bool { slot < CONTROL_NAMES.len() && (c.set >> slot) & 1 == 1 }
 
 pub fn Controls.lookup(c: Controls, slot: u64) -> Option<f64> {
     if c.has(slot) { .Some(c.values[slot]) } else { .None }
@@ -129,12 +152,15 @@ pub fn Controls.value_or(c: Controls, slot: u64, fallback: f64) -> f64 {
 }
 
 pub fn Controls.put(mut c: Controls, slot: u64, value: f64) {
+    if slot >= CONTROL_NAMES.len() { return }
     let one: u64 = 1
     c.set |= one << slot
     c.values[slot] = value
+    if slot == NOTE { c.pitched = false }
 }
 
 pub fn Controls.unset(mut c: Controls, slot: u64) {
+    if slot >= CONTROL_NAMES.len() { return }
     let one: u64 = 1
     c.set &= ~(one << slot)
     c.values[slot] = 0.0
@@ -199,14 +225,31 @@ priv fn scale_steps(name: str) -> Option<Vec<f64>> {
     })
 }
 
-/// The MIDI number of a scale degree, where `scale` reads `C4:minor` or `D:minor:pentatonic`.
-pub fn scale_note(scale: str, degree: f64) -> Option<f64> {
+/// The root and the steps of a scale such as `C4:minor` or `D:minor:pentatonic`.
+priv fn read_scale(scale: str) -> Option<(f64, Vec<f64>)> {
     let colon = scale.find(":") catch { NotFound {} => return .None }
     let root = parse_note(scale[..colon])?
     let mode = scale[colon + 1..].clone()
-    let steps = scale_steps(mode.replace(":", " "))?
+    .Some((root, scale_steps(mode.replace(":", " "))?))
+}
+
+/// The scale's note nearest to `note`, or the higher one when two are as near.
+priv fn nearest_note(scale: str, note: f64) -> Option<f64> {
+    let (root, steps) = read_scale(scale)?
+    let octave = std.f64.floor((note - root) / 12.0)
+    let base = root + octave * 12.0
+    let best = base
+    for step in steps {
+        if (base + step - note).abs() <= (best - note).abs() { best = base + step }
+    }
+    .Some(if (base + 12.0 - note).abs() <= (best - note).abs() { base + 12.0 } else { best })
+}
+
+/// The MIDI number of a scale degree. A degree between two steps gives the higher one.
+pub fn scale_note(scale: str, degree: f64) -> Option<f64> {
+    let (root, steps) = read_scale(scale)?
     let count = steps.len().to_f64()
-    let whole = std.f64.floor(degree)
+    let whole = std.f64.ceil(degree)
     let octave = std.f64.floor(whole / count)
     let index = (whole - octave * count).to_u64()
     .Some(root + octave * 12.0 + steps[index])
