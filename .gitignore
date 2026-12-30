@@ -1,10 +1,4 @@
 .blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
 /strigoi
+/strigoi_cli
 *.wav
