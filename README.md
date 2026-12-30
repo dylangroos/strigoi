@@ -2,7 +2,7 @@
 
 Live-coded music for [Blood](https://github.com/anomalyco/blood). Edit the song, save, and the beat changes while it plays.
 
-**[Play it in your browser](https://strigoi.grove.wtf)** · [Docs](https://strigoi.grove.wtf/docs)
+**[Play it in your browser](https://strigoi.grove.wtf)** · [Docs](https://strigoi.grove.wtf/docs) · [Changelog](.github/CHANGELOG.md)
 
 ```js
 setcpm(124/4)

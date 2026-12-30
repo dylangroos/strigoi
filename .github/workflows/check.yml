@@ -39,9 +39,9 @@ jobs:
         run: |
           version=$(./strigoi --version | cut -d' ' -f2)
           grep -q "version: \"$version\"" package.blood
-          grep -q "version: \"$version\"" cli/package.blood
+          grep -q "version: \"$version\"" src/cli/package.blood
           grep -q "strigoi@v$version" README.md
-          grep -q "^## $version" CHANGELOG.md
+          grep -q "^## $version" .github/CHANGELOG.md
 
       - name: Render every song
         run: |
